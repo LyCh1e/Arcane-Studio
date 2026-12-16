@@ -24,8 +24,8 @@ Agents can run on Claude, GPT, Gemini, Grok or a local Ollama model.
   hands them out, and hires a teammate when a role is missing.
 - **Several offices, connected.** Up to 4 offices, each with its own project. Connected offices
   work in parallel on different parts of the same project and share their work.
-- **Every result saved.** Finished work lands in the Outputs tab as files you can read in the
-  app, open, or save to your Downloads folder.
+- **A shared project folder.** Link a folder to an office and its agents read the files in it
+  and update the same files, with every earlier version kept and an Undo for each task.
 
 ## User guide
 
@@ -243,7 +243,43 @@ untick **Look things up in the second brain** in its settings.
 Your notes are only read, never changed, and stay on your computer. The parts an agent uses are
 sent to its provider along with the task.
 
-### 11. Outputs
+### 11. Project folder
+
+The first time you give an office a task, the app asks where that office should keep its
+work:
+
+- **Link a folder**: use a folder you already have, such as an existing project.
+- **Create a new folder**: pick where it goes; it's named after the office's project.
+- **Not now**: results go to the Outputs folder as new files, as before.
+
+You can link, change, open or unlink the folder any time under **Project folder** in the office
+card (Team tab). Each office can have its own folder.
+
+With a project folder, agents work on the same files instead of making new ones:
+
+- Before each task an agent gets the list of files in the folder and the contents of the ones
+  that matter most: files the task names, files it changed last time, then the newest.
+  Subscription agents (Claude Code, Codex, Gemini CLI) also run inside the folder, so they can
+  read more of it themselves.
+- An agent hands back each file it creates or changes, named with its path. The app writes it
+  into the folder, replacing the old version. A task like "Raise the latte price in menu.md"
+  updates `menu.md` itself.
+- A reply that doesn't name any file is saved as `<task>.<format>`, so running the same task
+  again updates that file. A manager's plan isn't saved as a file.
+- Before a file is replaced, its old version is copied to the hidden `.agentstudio\history`
+  folder inside the project (the last 10 versions of each file). Under the agent's result,
+  **Undo** puts back every file that task changed and removes the ones it created.
+- If you or another agent change a file while an agent is working on it, your version stays and
+  the agent's is saved next to it as `name (Ada's version).ext`.
+- Agents can only write inside the folder: paths that point outside it, or into `.git`, are
+  refused. Demo runs never write to it.
+- Word, PDF and Excel files are made from Markdown, which the app keeps in
+  `.agentstudio\sources` so agents can edit the content later. If you edit one of those files
+  in Word or Excel, agents are told their copy may be out of date.
+
+The **Files** tab shows the project folder's files, newest first, and who last changed each one.
+
+### 12. File formats
 
 Every finished task is saved as a file. Pick the type under **Result file** when you hire or
 edit an agent:
@@ -267,7 +303,7 @@ name a file by putting the name on the block's first line (```` ```report.csv ``
 `.docx`, `.pdf` or `.xlsx` is turned into that kind of file. Word, PDF and Excel files open in
 their own apps: press **Open** in the viewer.
 
-Open the **Outputs** tab to see them, newest first. Click one to read it in the app, then:
+Without a project folder, the **Files** tab shows the Outputs folder, newest first. Click one to read it in the app, then:
 
 - **Open**: open it with its default program (a browser for `.html`, for example),
 - **Show in folder**: open File Explorer with the file selected,

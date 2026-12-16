@@ -167,21 +167,41 @@ pub fn pick(agent_fmt: &str, task: &str) -> &'static str {
     fmt_in_task(task).unwrap_or_else(|| norm(agent_fmt))
 }
 
-/// What to tell the agent about the format its result is saved in.
-pub fn prompt_for(fmt: &str) -> String {
+/// What to tell the agent about the format its result is saved in. With a project folder,
+/// results are files in that folder, named by the agent.
+pub fn prompt_for(fmt: &str, project: bool) -> String {
     let f = norm(fmt);
+    let md_style = "Write Word, PDF and web page content in Markdown so it formats well: # headings, - bullet lists, 1. numbered lists, **bold**, and tables as | a | b | rows with a |---| line under the header row.";
+    let kind = match f {
+        "md" => "a Markdown file (.md)".to_string(),
+        "txt" => "a text file (.txt)".to_string(),
+        "html" => "a web page (.html)".to_string(),
+        "docx" => "a Word document (.docx)".to_string(),
+        "pdf" => "a PDF (.pdf)".to_string(),
+        "csv" => "a CSV spreadsheet (.csv)".to_string(),
+        "xlsx" => "an Excel workbook (.xlsx)".to_string(),
+        c => CODE_FORMATS.iter().find(|x| x.0 == c).map(|x| format!("a {} file", x.1)).unwrap_or_else(|| "a file".into()),
+    };
+    if project {
+        let sheet = match f {
+            "csv" | "xlsx" => " Put spreadsheet data in Markdown tables (| a | b | rows with a |---| line under the header row); in an Excel file each table becomes its own sheet. Write numbers without units so they stay numbers.",
+            "html" => " A web page block may also hold one complete HTML document.",
+            _ => "",
+        };
+        return format!(
+            "You share the project folder above with your team. To create or change a file in it, put the complete new version in a fenced code block whose opening line is the file's path, such as ```notes/plan.docx or ```src/app.py. To update an existing file, use its exact path: what you write replaces it, so include everything that should stay, not only the changes. Change only the files the task needs and don't rewrite files you don't need to touch. Word (.docx), PDF (.pdf) and Excel (.xlsx) files are written from the Markdown in the block.{sheet} {md_style}\nUnless the task says otherwise, deliver your main result as {kind}: update the existing file it belongs in, or pick a short, clear name for a new one. Outside the file blocks, say in a line or two what you changed."
+        );
+    }
     let files = "\nTo hand over extra files, put each in a fenced code block whose opening line names the file, such as ```report.csv or ```app.py. Word (.docx), PDF (.pdf) and Excel (.xlsx) files are made from the Markdown inside such a block.";
-    let md_style = "Write it in Markdown so it formats well: # headings, - bullet lists, 1. numbered lists, **bold**, and tables as | a | b | rows with a |---| line under the header row. Write the content itself, not instructions for making the file.";
     let body = match f {
         "md" | "txt" => "Reply with the finished work only, in plain text. Short headings and dashes for lists are fine; no markdown symbols such as ** or #.".to_string(),
-        "html" => format!("Your result is saved as a web page (.html). {md_style} If a designed page suits the work better, reply with one complete HTML document in a ```html block instead."),
-        "docx" => format!("Your result is saved as a Word document (.docx). {md_style}"),
-        "pdf" => format!("Your result is saved as a PDF. {md_style}"),
+        "html" => format!("Your result is saved as {kind}. {md_style} If a designed page suits the work better, reply with one complete HTML document in a ```html block instead."),
+        "docx" | "pdf" => format!("Your result is saved as {kind}. {md_style} Write the content itself, not instructions for making the file."),
         "csv" => "Your result is saved as a CSV spreadsheet. Put the data in one Markdown table (| a | b | rows with a |---| line under the header row), or in a ```csv block. Keep any notes outside the table short.".to_string(),
         "xlsx" => "Your result is saved as an Excel workbook (.xlsx). Put the data in Markdown tables (| a | b | rows with a |---| line under the header row); each table becomes its own sheet. Write numbers without units inside cells so they stay numbers. Keep any notes outside the tables short.".to_string(),
         c => {
-            let lang = CODE_FORMATS.iter().find(|x| x.0 == c).map(|x| (x.1, x.2[0])).unwrap_or(("code", "text"));
-            format!("Your result is saved as a {} file. Reply with the complete file in one ```{} block, ready to run or use. Put explanations in code comments, with at most a few short lines of notes outside the block.", lang.0, lang.1)
+            let lang = CODE_FORMATS.iter().find(|x| x.0 == c).map(|x| x.2[0]).unwrap_or("text");
+            format!("Your result is saved as {kind}. Reply with the complete file in one ```{lang} block, ready to run or use. Put explanations in code comments, with at most a few short lines of notes outside the block.")
         }
     };
     format!("{body}{files}")
@@ -1247,8 +1267,8 @@ pub fn fences(text: &str) -> Vec<(String, String)> {
 pub fn fence_name(info: &str) -> Option<String> {
     for tok in info.split_whitespace() {
         let t = tok.trim_start_matches("title=").trim_start_matches("file=").trim_start_matches("filename=").trim_start_matches("name=").trim_matches(|c| c == '"' || c == '\'' || c == ':');
-        let t = t.rsplit(['/', '\\']).next().unwrap_or(t);
-        if let Some((stem, ext)) = t.rsplit_once('.') {
+        let last = t.rsplit(['/', '\\']).next().unwrap_or(t);
+        if let Some((stem, ext)) = last.rsplit_once('.') {
             if !stem.is_empty() && !ext.is_empty() && ext.len() <= 10 && ext.chars().all(|c| c.is_ascii_alphanumeric()) {
                 return Some(t.to_string());
             }
@@ -1258,6 +1278,30 @@ pub fn fence_name(info: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// The reply with each block that names a file shown as "[file: name]", for short previews.
+pub fn fold_files(text: &str) -> String {
+    let mut out = vec![];
+    let mut skipping = false;
+    for line in text.lines() {
+        let t = line.trim_start();
+        if skipping {
+            if t.starts_with("```") {
+                skipping = false;
+            }
+            continue;
+        }
+        if let Some(info) = t.strip_prefix("```") {
+            if let Some(n) = fence_name(info) {
+                out.push(format!("[file: {n}]"));
+                skipping = true;
+                continue;
+            }
+        }
+        out.push(line.to_string());
+    }
+    out.join("\n")
 }
 
 /// The bytes of a file in `fmt` made from Markdown text.
@@ -1335,5 +1379,6 @@ mod tests {
         assert_eq!(fence_name("python title=\"app.py\"").as_deref(), Some("app.py"));
         assert_eq!(fence_name("report.csv").as_deref(), Some("report.csv"));
         assert_eq!(fence_name("python"), None);
+        assert_eq!(fold_files("Done.\n```menu.md\n# Menu\n```\n```python\nx\n```"), "Done.\n[file: menu.md]\n```python\nx\n```");
     }
 }

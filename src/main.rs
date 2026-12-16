@@ -4,6 +4,7 @@
 mod api;
 mod data;
 mod export;
+mod project;
 mod scene;
 
 use api::{Ev, Outcome, Req};
@@ -237,8 +238,12 @@ struct App {
     toast: Option<(String, f64)>,
     outputs: Vec<data::OutFile>,
     outputs_at: f64,
+    proj_files: Vec<project::Entry>,
     out_note: String,
     viewer: Option<Viewer>,
+    /// An office waiting for you to pick its project folder, with the tasks held until then.
+    ask_folder: Option<(String, Vec<(String, Start)>)>,
+    folder_note: String,
 }
 
 fn new_id(salt: u64) -> String {
@@ -292,8 +297,11 @@ impl App {
             toast: None,
             outputs: vec![],
             outputs_at: -100.0,
+            proj_files: vec![],
             out_note: String::new(),
             viewer: None,
+            ask_folder: None,
+            folder_note: String::new(),
             rt: HashMap::new(),
             sel: None,
             tab: Tab::Task,
@@ -499,6 +507,11 @@ impl App {
         self.store.agents.iter_mut().find(|a| a.id == id)
     }
 
+    /// The office's project folder, when one is linked and still there.
+    fn folder_of(&self, office: &str) -> Option<std::path::PathBuf> {
+        self.office_ref(office).map(|o| std::path::PathBuf::from(o.folder.trim())).filter(|p| !p.as_os_str().is_empty() && p.is_dir())
+    }
+
     fn office_ref(&self, id: &str) -> Option<&Office> {
         self.store.offices.iter().find(|o| o.id == id)
     }
@@ -683,7 +696,7 @@ impl App {
 
     // ---------- prompts ----------
 
-    fn system_for(&self, a: &Agent, chat: bool, fmt: &str) -> String {
+    fn system_for(&self, a: &Agent, chat: bool, fmt: &str, task: &str) -> String {
         let office = self.office_ref(&a.office);
         let mut s = format!("You are {}, the {} on a small AI team in Agent Studio. {}\n", a.name, a.role, a.ins);
         if let Some(o) = office.filter(|o| !o.project.trim().is_empty()) {
@@ -760,6 +773,11 @@ impl App {
                 }
             }
         }
+        if let Some(dir) = self.folder_of(&a.office) {
+            let prefer: Vec<String> = a.changes.iter().map(|c| c.rel.clone()).collect();
+            s.push_str(&format!("\nYour office's project folder, shared by everyone in it. {}\n", if chat { "You can read it but not change it while chatting." } else { "Read what's there before writing, and build on it." }));
+            s.push_str(&project::context(&dir, task, &prefer, if chat { 8_000 } else { 60_000 }));
+        }
         if chat {
             if !a.out.is_empty() {
                 s.push_str(&format!("\nYour most recent finished work:\n\"\"\"\n{}\n\"\"\"\n", a.out));
@@ -770,7 +788,7 @@ impl App {
             s.push_str("\nYou are chatting with the person who runs the company. Reply in character, conversationally and briefly, in plain text.");
         } else {
             s.push('\n');
-            s.push_str(&export::prompt_for(fmt));
+            s.push_str(&export::prompt_for(fmt, self.folder_of(&a.office).is_some()));
         }
         s
     }
@@ -829,6 +847,24 @@ impl App {
 
     fn start(&mut self, ctx: &egui::Context, now: f64, id: &str, mut s: Start) {
         let Some(a) = self.agent(id).cloned() else { return };
+        if !s.chat {
+            let ask = self.office_ref(&a.office).map(|o| o.folder.trim().is_empty() && !o.folder_asked).unwrap_or(false);
+            if ask {
+                match self.ask_folder.as_mut() {
+                    Some((oid, held)) if *oid == a.office => {
+                        held.push((id.to_string(), s));
+                        return;
+                    }
+                    // another office is asking first; this task uses Outputs this time
+                    Some(_) => {}
+                    None => {
+                        self.ask_folder = Some((a.office.clone(), vec![(id.to_string(), s)]));
+                        self.folder_note.clear();
+                        return;
+                    }
+                }
+            }
+        }
         let rt = self.rt.entry(id.to_string()).or_default();
         if rt.busy {
             return;
@@ -880,7 +916,8 @@ impl App {
             key: self.key_for(provider),
             model,
             effort: if a.effort.trim().is_empty() { self.store.settings.effort.clone() } else { a.effort.clone() },
-            system: self.system_for(&a, s.chat, export::pick(&a.fmt, &s.task)),
+            system: self.system_for(&a, s.chat, export::pick(&a.fmt, &s.task), &s.task),
+            workdir: self.folder_of(&a.office),
             messages,
             web: a.web && !s.chat && anthropic,
             cancel: cancel.clone(),
@@ -893,6 +930,11 @@ impl App {
             }),
         };
         api::spawn(req, self.tx.clone(), ctx.clone());
+        if !s.chat {
+            if let Some(x) = self.agent_mut(id) {
+                x.started = data::now_secs();
+            }
+        }
         let place = match data::kind(&a.kind).spot {
             _ if self.ingests(&a, &s.task) => Some(Place::Server),
             Spot::Library => Some(Place::Library),
@@ -1132,7 +1174,7 @@ impl App {
             let mgr = Self::is_manager(a);
             let names: Vec<String> = self.store.agents.iter().map(|x| x.name.clone()).collect();
             // a manager's reply: the plan, without the HIRE and ASSIGN lines
-            let reply = if mgr { data::parse_assignments(&data::parse_hires(&text).0, &names).0 } else { text.clone() };
+            let reply = if mgr { data::parse_assignments(&data::parse_hires(&text).0, &names).0 } else { export::fold_files(&text) };
             self.post_reply(id, reply, false);
         }
         let Some(a) = self.agent_mut(id) else { return };
@@ -1141,15 +1183,33 @@ impl App {
         let a = a.clone();
         let office_name = self.office_name(&a.office);
         let topic = if a.task.trim().is_empty() { self.office_ref(&a.office).map(|o| o.project.clone()).unwrap_or_default() } else { a.task.clone() };
-        let files = match data::save_output(&a.name, &a.role, &office_name, &topic, &a.out, a.demo, export::pick(&a.fmt, &a.task)) {
-            Ok(v) => v.iter().filter_map(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()).collect(),
-            Err(e) => {
-                self.out_note = format!("Couldn't save {}'s result: {e}", a.name);
-                vec![]
-            }
+        let fmt = export::pick(&a.fmt, &a.task);
+        let mut changes: Vec<project::Change> = vec![];
+        let files: Vec<String> = match self.folder_of(&a.office) {
+            // demo text never goes into your project
+            Some(_) if a.demo => vec![],
+            Some(dir) => match project::apply(&dir, project::files_for(&topic, &a.name, &a.out, fmt, !Self::is_manager(&a)), a.started, &a.name) {
+                Ok(c) => {
+                    let v = c.iter().map(|c| dir.join(&c.rel).to_string_lossy().to_string()).collect();
+                    changes = c;
+                    v
+                }
+                Err(e) => {
+                    self.out_note = format!("Couldn't save {}'s files: {e}", a.name);
+                    vec![]
+                }
+            },
+            None => match data::save_output(&a.name, &a.role, &office_name, &topic, &a.out, a.demo, fmt) {
+                Ok(v) => v.iter().filter_map(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()).collect(),
+                Err(e) => {
+                    self.out_note = format!("Couldn't save {}'s result: {e}", a.name);
+                    vec![]
+                }
+            },
         };
         if let Some(x) = self.agent_mut(id) {
             x.out_files = files;
+            x.changes = changes;
         }
         self.outputs_at = -100.0;
         self.dirty = true;
@@ -1746,7 +1806,7 @@ impl App {
 
     fn side(&mut self, ui: &mut egui::Ui, now: f64) {
         ui.horizontal(|ui| {
-            for (t, label) in [(Side::Team, "Team"), (Side::Skills, "Skills"), (Side::Outputs, "Outputs")] {
+            for (t, label) in [(Side::Team, "Team"), (Side::Skills, "Skills"), (Side::Outputs, "Files")] {
                 let on = self.side_tab == t;
                 let b = egui::Button::new(RichText::new(label).font(scene::semi(14.0)).color(if on { Color32::WHITE } else { PRIMARY }))
                     .fill(if on { PRIMARY } else { scene::light(PRIMARY, 0.9) })
@@ -1889,6 +1949,10 @@ impl App {
     }
 
     fn outputs_ui(&mut self, ui: &mut egui::Ui, now: f64) {
+        if let Some(dir) = self.folder_of(&self.office) {
+            self.project_ui(ui, now, &dir);
+            return;
+        }
         if now - self.outputs_at > 3.0 {
             self.outputs = data::list_outputs();
             self.outputs_at = now;
@@ -1905,7 +1969,7 @@ impl App {
                 }
             });
         });
-        ui.label(RichText::new(format!("Every finished task is saved in {}. Code blocks are also saved as their own files.", data::short_path(&dir))).small().color(MUTED));
+        ui.label(RichText::new(format!("Every finished task is saved in {} as a new file. Link a project folder in the Team tab's office card so agents update the same files instead.", data::short_path(&dir))).small().color(MUTED));
         if !self.out_note.is_empty() {
             ui.label(RichText::new(&self.out_note).small().color(PRIMARY));
         }
@@ -1939,6 +2003,73 @@ impl App {
                     .on_hover_cursor(egui::CursorIcon::PointingHand);
                 if r.clicked() {
                     open = Some(f.path.clone());
+                }
+                ui.add_space(4.0);
+            }
+        });
+        if let Some(p) = open {
+            self.view(&p);
+        }
+    }
+
+    /// The Files tab for an office with a project folder: its files, newest first.
+    fn project_ui(&mut self, ui: &mut egui::Ui, now: f64, dir: &std::path::Path) {
+        if now - self.outputs_at > 3.0 {
+            self.proj_files = project::list(dir, 2000);
+            self.outputs_at = now;
+        }
+        let fname = dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        ui.horizontal(|ui| {
+            heading(ui, "Project files");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.add(soft_btn("Open folder", PRIMARY)).clicked() {
+                    if let Err(e) = data::open_path(dir) {
+                        self.out_note = format!("Couldn't open the folder: {e}");
+                    }
+                }
+            });
+        });
+        ui.label(RichText::new(format!("{}'s agents read and update the files in {fname}. Before a file changes, its old version is kept in the hidden .agentstudio folder.", self.office_name(&self.office))).small().color(MUTED));
+        if !self.out_note.is_empty() {
+            ui.label(RichText::new(&self.out_note).small().color(PRIMARY));
+        }
+        ui.add_space(6.0);
+        if self.proj_files.is_empty() {
+            ui.label(RichText::new("The folder is empty. Give an agent a task, and the files it writes show up here.").color(MUTED));
+            return;
+        }
+        // who last touched each file
+        let mut by: HashMap<String, String> = HashMap::new();
+        for a in self.store.agents.iter().filter(|a| a.office == self.office) {
+            for c in &a.changes {
+                by.insert(c.rel.clone(), a.name.clone());
+            }
+        }
+        let mut open: Option<std::path::PathBuf> = None;
+        ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            for f in &self.proj_files {
+                let ext = f.rel.rsplit_once('.').map(|x| x.1.to_uppercase()).unwrap_or_else(|| "FILE".into());
+                let r = Frame::new()
+                    .fill(Color32::WHITE)
+                    .stroke(Stroke::new(1.0, LINE))
+                    .corner_radius(10)
+                    .inner_margin(Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            chip(ui, &ext, if ext == "MD" { TEAL } else { PRIMARY });
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new(&f.rel).font(scene::semi(13.0)).color(INK));
+                                let who = by.get(&f.rel).map(|n| format!(" · last changed by {n}")).unwrap_or_default();
+                                ui.label(RichText::new(format!("{} · {}{who}", data::ago(f.modified), project::size_label(f.size))).small().color(MUTED));
+                            });
+                        });
+                    })
+                    .response
+                    .interact(Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                if r.clicked() {
+                    open = Some(dir.join(&f.rel));
                 }
                 ui.add_space(4.0);
             }
@@ -2111,6 +2242,99 @@ impl App {
         }
     }
 
+    /// Links a project folder to an office: one you pick, or a new one made where you choose.
+    fn link_folder(&mut self, office: &str, create: bool) -> bool {
+        let Some(o) = self.office_ref(office) else { return false };
+        let oname = o.name.clone();
+        let name = if o.project.trim().is_empty() { o.name.clone() } else { o.project.trim().lines().next().unwrap_or("").chars().take(40).collect() };
+        let title = if create { "Where should the new project folder go?" } else { "Pick the project folder" };
+        let Some(picked) = rfd::FileDialog::new().set_title(title).pick_folder() else { return false };
+        let dir = if create {
+            match project::create(&picked, &name) {
+                Ok(p) => p,
+                Err(e) => {
+                    self.folder_note = format!("Couldn't make the folder: {e}");
+                    return false;
+                }
+            }
+        } else {
+            picked
+        };
+        let home = dirs::home_dir();
+        if dir.parent().is_none() || home.as_deref() == Some(dir.as_path()) {
+            self.folder_note = "Pick a folder for this project, not a whole drive or your home folder.".into();
+            return false;
+        }
+        if let Some(o) = self.store.offices.iter_mut().find(|o| o.id == office) {
+            o.folder = dir.to_string_lossy().to_string();
+            o.folder_asked = true;
+        }
+        self.dirty = true;
+        self.outputs_at = -100.0;
+        self.folder_note.clear();
+        self.toast = Some((format!("{oname} now works in the folder {}.", dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()), f64::NAN));
+        true
+    }
+
+    /// Asks where an office should keep its work, the first time it gets a task.
+    fn folder_ui(&mut self, ctx: &egui::Context, now: f64) {
+        let Some((oid, held)) = self.ask_folder.as_ref() else { return };
+        let oid = oid.clone();
+        let n = held.len();
+        let oname = self.office_name(&oid);
+        let mut choice: Option<u8> = None;
+        let modal = egui::Modal::new(Id::unique("folder")).show(ctx, |ui| {
+            ui.set_width(460.0);
+            ui.label(RichText::new(format!("Where should {oname} keep its work?")).font(scene::bold(18.0)).color(INK));
+            ui.add_space(6.0);
+            ui.label("Link a project folder and the agents in this office work on the files in it: they read what's there and update the same files instead of making new ones each time.");
+            ui.add_space(4.0);
+            ui.label(RichText::new("Before an agent changes a file, the old version is kept, and you can undo an agent's changes. Agents only write inside this folder.").small().color(MUTED));
+            if n > 0 {
+                ui.add_space(4.0);
+                ui.label(RichText::new(format!("{n} task{} will start once you choose.", if n == 1 { "" } else { "s" })).small().color(MUTED));
+            }
+            if !self.folder_note.is_empty() {
+                ui.label(RichText::new(&self.folder_note).small().color(RED));
+            }
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if ui.add(primary_btn("Link a folder...")).on_hover_text("Use a folder you already have, such as an existing project").clicked() {
+                    choice = Some(0);
+                }
+                if ui.add(soft_btn("Create a new folder...", PRIMARY)).on_hover_text("Pick where it goes; it's named after the office's project").clicked() {
+                    choice = Some(1);
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add(egui::Button::new(RichText::new("Not now").color(MUTED)).frame(false)).on_hover_text("Save results to the Outputs folder instead. You can link a folder later in the office card.").clicked() {
+                        choice = Some(2);
+                    }
+                });
+            });
+        });
+        if modal.should_close() && choice.is_none() {
+            choice = Some(2);
+        }
+        let go = match choice {
+            Some(c @ (0 | 1)) => self.link_folder(&oid, c == 1),
+            Some(_) => {
+                if let Some(o) = self.store.offices.iter_mut().find(|o| o.id == oid) {
+                    o.folder_asked = true;
+                }
+                self.dirty = true;
+                true
+            }
+            None => false,
+        };
+        if go {
+            if let Some((_, held)) = self.ask_folder.take() {
+                for (id, s) in held {
+                    self.start(ctx, now, &id, s);
+                }
+            }
+        }
+    }
+
     fn office_card(&mut self, ui: &mut egui::Ui, now: f64) {
         let oid = self.office.clone();
         let accent = self.accent(&oid);
@@ -2119,6 +2343,7 @@ impl App {
         let can_delete = self.store.offices.len() > 1;
         let mut delete = false;
         let mut kick = false;
+        let mut folder_act: Option<u8> = None;
         let mut kick_all = false;
         let mut toggles: Vec<(String, bool)> = vec![];
         let mut jump: Option<(String, String)> = None;
@@ -2162,6 +2387,38 @@ impl App {
             ui.label(RichText::new("Project").small().color(MUTED));
             if ui.add(TextEdit::multiline(&mut o.project).desired_rows(2).desired_width(f32::INFINITY).hint_text("What is this office working on? Every agent here sees it.")).changed() {
                 self.dirty = true;
+            }
+            ui.add_space(4.0);
+            ui.label(RichText::new("Project folder").small().color(MUTED));
+            let folder = std::path::PathBuf::from(o.folder.trim());
+            if o.folder.trim().is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    if ui.add(soft_btn("Link a folder", PRIMARY)).on_hover_text("Agents here read and update the files in it").clicked() {
+                        folder_act = Some(0);
+                    }
+                    if ui.add(soft_btn("Create a new folder", PRIMARY)).clicked() {
+                        folder_act = Some(1);
+                    }
+                });
+                ui.label(RichText::new("Until you link one, results are saved to Outputs as new files.").small().color(MUTED));
+            } else {
+                let fname = folder.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| o.folder.clone());
+                ui.horizontal_wrapped(|ui| {
+                    let col = if folder.is_dir() { INK } else { RED };
+                    ui.label(RichText::new(fname.clone()).font(scene::semi(13.5)).color(col)).on_hover_text(data::short_path(&folder));
+                    if ui.small_button("Open").clicked() {
+                        folder_act = Some(2);
+                    }
+                    if ui.small_button("Change").clicked() {
+                        folder_act = Some(0);
+                    }
+                    if ui.small_button("Unlink").on_hover_text("Agents go back to saving in Outputs. Nothing in the folder is deleted.").clicked() {
+                        folder_act = Some(3);
+                    }
+                });
+                if !folder.is_dir() {
+                    ui.label(RichText::new("Can't find this folder. Link it again, or pick another.").small().color(RED));
+                }
             }
             ui.add_space(6.0);
             match &manager {
@@ -2223,6 +2480,27 @@ impl App {
         if let Some((o, a)) = jump {
             self.office = o;
             self.select(Some(a));
+        }
+        match folder_act {
+            Some(c @ (0 | 1)) => {
+                self.link_folder(&oid, c == 1);
+                if !self.folder_note.is_empty() {
+                    self.toast = Some((std::mem::take(&mut self.folder_note), f64::NAN));
+                }
+            }
+            Some(2) => {
+                if let Some(d) = self.folder_of(&oid) {
+                    let _ = data::open_path(&d);
+                }
+            }
+            Some(3) => {
+                if let Some(o) = self.store.offices.iter_mut().find(|o| o.id == oid) {
+                    o.folder.clear();
+                    o.folder_asked = true;
+                }
+                self.dirty = true;
+            }
+            _ => {}
         }
         if kick {
             if let Some((mid, _)) = manager {
@@ -2509,7 +2787,46 @@ impl App {
                 if let Some(t) = a.out_at {
                     ui.label(RichText::new(format!("Finished {}{}", data::ago(t), if a.demo { " · demo run" } else { "" })).small().color(MUTED));
                 }
-                if !a.out_files.is_empty() {
+                if !a.changes.is_empty() {
+                    let dir = self.folder_of(&a.office);
+                    let mut undo = false;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("In the project folder:").small().color(MUTED));
+                        for c in &a.changes {
+                            let what = if c.conflict {
+                                "saved beside it: someone else changed the file meanwhile"
+                            } else if c.backup.is_empty() {
+                                "new file"
+                            } else {
+                                "updated; the old version is kept"
+                            };
+                            let tag = if c.conflict { " (copy)" } else if c.backup.is_empty() { " (new)" } else { " (updated)" };
+                            if ui.link(RichText::new(format!("{}{tag}", c.rel)).small()).on_hover_text(what).clicked() {
+                                if let Some(d) = &dir {
+                                    self.view(&d.join(&c.rel));
+                                }
+                            }
+                        }
+                        if dir.is_some() && ui.small_button("Undo").on_hover_text("Put these files back the way they were before this task").clicked() {
+                            undo = true;
+                        }
+                    });
+                    if undo {
+                        if let Some(d) = dir {
+                            let note = match project::undo(&d, &a.changes) {
+                                Ok(n) => format!("Undid {}'s changes to {n} file{}.", a.name, if n == 1 { "" } else { "s" }),
+                                Err(e) => format!("Couldn't undo everything: {e}"),
+                            };
+                            self.toast = Some((note, f64::NAN));
+                            if let Some(x) = self.agent_mut(&a.id) {
+                                x.changes.clear();
+                                x.out_files.clear();
+                            }
+                            self.outputs_at = -100.0;
+                            self.dirty = true;
+                        }
+                    }
+                } else if !a.out_files.is_empty() {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new("Saved to Outputs:").small().color(MUTED));
                         for n in &a.out_files {
@@ -2518,6 +2835,8 @@ impl App {
                             }
                         }
                     });
+                } else if a.demo && self.folder_of(&a.office).is_some() {
+                    ui.label(RichText::new("Demo runs don't write to your project folder.").small().color(MUTED));
                 }
             }
         });
@@ -3127,6 +3446,7 @@ impl eframe::App for App {
         }
         self.viewer_ui(&ctx);
         self.server_ui(&ctx);
+        self.folder_ui(&ctx, now);
         if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
             let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("drop")));
             let r = ctx.content_rect();

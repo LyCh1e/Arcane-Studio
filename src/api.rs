@@ -40,6 +40,8 @@ pub struct Req {
     pub cli: Option<std::path::PathBuf>,
     /// The second brain and what to look up in it.
     pub brain: Option<(Arc<crate::data::Brain>, String)>,
+    /// The office's project folder: command-line tools run there so they can read it.
+    pub workdir: Option<std::path::PathBuf>,
 }
 
 pub fn spawn(mut req: Req, tx: Sender<Ev>, ctx: eframe::egui::Context) {
@@ -376,7 +378,8 @@ fn call_cli(req: &Req, tx: &Sender<Ev>, ctx: &eframe::egui::Context) -> Result<O
             }
         }
     }
-    cmd.current_dir(&dir).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let cwd = req.workdir.clone().filter(|w| w.is_dir()).unwrap_or_else(|| dir.clone());
+    cmd.current_dir(&cwd).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -509,6 +512,7 @@ mod tests {
             demo: None,
             cli: Some(exe),
             brain: None,
+            workdir: None,
         };
         call_cli(&req, &tx, &eframe::egui::Context::default())
     }
@@ -555,7 +559,7 @@ printf 'Mars, Jupiter, Saturn' > "$out""#);
         let req_msgs = vec![(true, "Hi".to_string()), (false, "Hello!".to_string()), (true, "Go".to_string())];
         let req = Req {
             run: 1, provider: "codex".into(), base: String::new(), key: String::new(), model: String::new(), effort: String::new(),
-            system: "Rules".into(), messages: req_msgs, web: false, cancel: Arc::new(AtomicBool::new(false)), demo: None, cli: None, brain: None,
+            system: "Rules".into(), messages: req_msgs, web: false, cancel: Arc::new(AtomicBool::new(false)), demo: None, cli: None, brain: None, workdir: None,
         };
         let p = cli_prompt(&req);
         assert!(p.starts_with("Rules\n\nConversation so far:"));

@@ -50,6 +50,10 @@ pub struct Agent {
     pub no_brain: bool,
     /// File format for results (an extension from export.rs); empty means Markdown.
     pub fmt: String,
+    /// When the latest task started (seconds), to spot files others changed meanwhile.
+    pub started: u64,
+    /// Files the latest task created or updated in the project folder, for Undo.
+    pub changes: Vec<crate::project::Change>,
 }
 
 impl Default for Agent {
@@ -84,6 +88,8 @@ impl Default for Agent {
             out_files: vec![],
             no_brain: false,
             fmt: String::new(),
+            started: 0,
+            changes: vec![],
         }
     }
 }
@@ -208,6 +214,10 @@ pub struct Office {
     pub color: usize,
     /// Ids of connected offices: same overall project, different aspects.
     pub links: Vec<String>,
+    /// The project folder the office's agents read and update; empty means the Outputs folder.
+    pub folder: String,
+    /// True once you've been asked to pick a folder and said not now.
+    pub folder_asked: bool,
 }
 
 pub const MAX_OFFICES: usize = 4;
@@ -611,7 +621,7 @@ pub fn save_output(agent: &str, role: &str, office: &str, task: &str, text: &str
         }
         let (p, data) = match name {
             Some(n) => {
-                let n = safe_file(&n);
+                let n = safe_file(n.rsplit(['/', '\\']).next().unwrap_or(&n));
                 let ext = n.rsplit('.').next().unwrap_or("").to_lowercase();
                 let data = match ext.as_str() {
                     "docx" | "pdf" | "xlsx" => export::render(&ext, n.rsplit_once('.').map(|x| x.0).unwrap_or(&n), &code),
