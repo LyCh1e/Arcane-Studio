@@ -207,7 +207,3 @@ cargo build --release --target x86_64-pc-windows-gnu
 ```
 
 Font: Inter, under the SIL Open Font License (see `assets/`).
-
-## Web prototype
-
-`web-prototype/index.html` is the earlier single-page browser version this app grew out of.
