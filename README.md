@@ -193,7 +193,19 @@ existed move into HQ.
 
 ## Build from source
 
-You need Rust 1.85 or newer.
+On Windows, double-click **`build.bat`** in the project folder. It checks for Rust (and offers
+to install it with winget if it's missing), builds the app, tells you where the program is
+(`target\release\agent-studio.exe`), and offers to start it. Run `build.bat run` from a
+terminal to build and start without the question.
+
+Prefer PowerShell? Run **`.\build.ps1`** from the project folder (add `-Run` to start the app
+afterwards). If PowerShell says running scripts is disabled, use
+`powershell -ExecutionPolicy Bypass -File .\build.ps1`.
+
+Rust on Windows also needs Microsoft's C++ build tools: install "Build Tools for Visual Studio"
+with **Desktop development with C++** ticked. The Rust installer usually offers to do this.
+
+To build by hand instead, run this in the project folder (not in `src`), with Rust 1.85 or newer:
 
 ```
 cargo build --release
