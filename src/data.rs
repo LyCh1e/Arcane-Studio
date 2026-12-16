@@ -35,6 +35,12 @@ pub struct Agent {
     pub sources: Vec<(String, String)>,
     pub chat: Vec<Msg>,
     pub created: u64,
+    /// Claude model id; empty means the app default.
+    pub model: String,
+    /// low, medium, high, xhigh or max; empty means the app default.
+    pub effort: String,
+    /// Managers only: true stops this manager from hiring teammates.
+    pub no_hire: bool,
 }
 
 impl Default for Agent {
@@ -62,6 +68,9 @@ impl Default for Agent {
             sources: vec![],
             chat: vec![],
             created: 0,
+            model: String::new(),
+            effort: String::new(),
+            no_hire: false,
         }
     }
 }
@@ -84,6 +93,20 @@ impl Default for Settings {
             skills_dir: String::new(),
         }
     }
+}
+
+/// Models an agent can run on: id, short name, what it's good for.
+pub const MODELS: &[(&str, &str, &str)] = &[
+    ("claude-opus-5-5", "Opus 5.5", "best quality"),
+    ("claude-sonnet-5-5", "Sonnet 5.5", "faster, lower cost"),
+    ("claude-haiku-5-5", "Haiku 5.5", "fastest, lowest cost"),
+];
+
+pub const EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+
+/// Short name for a model id, such as "Opus 5.5".
+pub fn model_name(id: &str) -> String {
+    MODELS.iter().find(|m| m.0 == id).map(|m| m.1.to_string()).unwrap_or_else(|| id.to_string())
 }
 
 /// An office: its own floor, crew and project.
@@ -178,6 +201,40 @@ pub fn kind(key: &str) -> &'static Kind {
     KINDS.iter().find(|k| k.key == key).unwrap_or(&KINDS[KINDS.len() - 1])
 }
 
+/// The kind that best fits a role title a manager asked for ("Designer" finds "UI designer").
+/// Unknown roles get the generalist kind.
+pub fn kind_for_role(role: &str) -> &'static Kind {
+    let r = role.trim().to_lowercase();
+    let hires = || KINDS.iter().filter(|k| k.key != "manager" && k.key != "custom");
+    hires()
+        .find(|k| k.key == r || k.role.to_lowercase() == r)
+        .or_else(|| hires().find(|k| !r.is_empty() && (k.role.to_lowercase().contains(&r) || r.contains(k.key))))
+        .unwrap_or(&KINDS[KINDS.len() - 1])
+}
+
+/// Splits a manager's reply into the rest of the text and its "HIRE Name: Role" lines.
+pub fn parse_hires(text: &str) -> (String, Vec<(String, String)>) {
+    let mut rest = vec![];
+    let mut out: Vec<(String, String)> = vec![];
+    for line in text.lines() {
+        let l = line.trim().trim_start_matches(['-', '*', '•']).trim();
+        if l.len() > 5 && l.is_char_boundary(5) && l[..5].eq_ignore_ascii_case("hire ") {
+            if let Some((who, role)) = l[5..].split_once(':') {
+                let who = who.trim().trim_start_matches('@').trim().to_string();
+                let role = role.trim().trim_end_matches(['.', ',', ';']).trim().to_string();
+                if !who.is_empty() && !role.is_empty() {
+                    if !out.iter().any(|(n, _)| n.eq_ignore_ascii_case(&who)) {
+                        out.push((who, role));
+                    }
+                    continue;
+                }
+            }
+        }
+        rest.push(line);
+    }
+    (rest.join("\n").trim().to_string(), out)
+}
+
 /// Splits a manager's reply into the plan text and its "ASSIGN Name: work" lines.
 /// Names are matched case-insensitively against `names`; unknown names are kept in the plan.
 pub fn parse_assignments(text: &str, names: &[String]) -> (String, Vec<(String, String)>) {
@@ -185,7 +242,7 @@ pub fn parse_assignments(text: &str, names: &[String]) -> (String, Vec<(String, 
     let mut out: Vec<(String, String)> = vec![];
     for line in text.lines() {
         let l = line.trim().trim_start_matches(['-', '*', '•']).trim();
-        let rest = if l.len() >= 7 && l[..7].eq_ignore_ascii_case("assign ") {
+        let rest = if l.len() >= 7 && l.is_char_boundary(7) && l[..7].eq_ignore_ascii_case("assign ") {
             Some(l[7..].trim())
         } else {
             l.strip_prefix('@')
@@ -232,6 +289,46 @@ pub fn data_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
         .join("AgentStudio")
         .join("state.json")
+}
+
+/// A path for display with the user's home folder hidden, so screenshots don't show the
+/// account name: `%APPDATA%\...` or `~\...` on Windows, `~/...` elsewhere.
+pub fn short_path(p: &Path) -> String {
+    let sep = std::path::MAIN_SEPARATOR;
+    let tail = |base: &Path, label: &str| -> Option<String> {
+        let rest = p.strip_prefix(base).ok()?;
+        let r = rest.to_string_lossy();
+        Some(if r.is_empty() { label.to_string() } else { format!("{label}{sep}{r}") })
+    };
+    if cfg!(windows) {
+        if let Some(s) = dirs::data_dir().and_then(|d| tail(&d, "%APPDATA%")) {
+            return s;
+        }
+    }
+    if let Some(s) = dirs::home_dir().and_then(|d| tail(&d, "~")) {
+        return s;
+    }
+    p.to_string_lossy().to_string()
+}
+
+/// Turns a `~` or `%APPDATA%` prefix back into the real folder.
+pub fn expand_path(s: &str) -> PathBuf {
+    let s = s.trim();
+    let split = |prefix: &str| -> Option<&str> {
+        let rest = s.strip_prefix(prefix)?;
+        if rest.is_empty() || rest.starts_with('/') || rest.starts_with('\\') {
+            Some(rest.trim_start_matches(['/', '\\']))
+        } else {
+            None
+        }
+    };
+    if let (Some(rest), Some(d)) = (split("%APPDATA%"), dirs::data_dir()) {
+        return if rest.is_empty() { d } else { d.join(rest) };
+    }
+    if let (Some(rest), Some(h)) = (split("~"), dirs::home_dir()) {
+        return if rest.is_empty() { h } else { h.join(rest) };
+    }
+    PathBuf::from(s)
 }
 
 pub fn load() -> Store {
@@ -311,7 +408,9 @@ fn parse_skill_md(text: &str) -> (Option<String>, Option<String>, String) {
 
 /// Loads every `<dir>/<skill>/SKILL.md`. Known skills gain their full text; new ones are added.
 pub fn load_dir(dir: &str, skills: &mut Vec<Skill>) -> Result<usize, String> {
-    let rd = std::fs::read_dir(Path::new(dir)).map_err(|e| format!("Can't open {dir}: {e}"))?;
+    let path = expand_path(dir);
+    let shown = short_path(&path);
+    let rd = std::fs::read_dir(&path).map_err(|e| format!("Can't open {shown}: {e}"))?;
     let mut n = 0;
     for e in rd.flatten() {
         let f = e.path().join("SKILL.md");
@@ -335,7 +434,7 @@ pub fn load_dir(dir: &str, skills: &mut Vec<Skill>) -> Result<usize, String> {
         }
     }
     if n == 0 {
-        return Err(format!("No SKILL.md files found under {dir}"));
+        return Err(format!("No SKILL.md files found under {shown}"));
     }
     Ok(n)
 }
@@ -356,12 +455,34 @@ pub fn guess_dir() -> Option<String> {
     }
     c.into_iter()
         .find(|p| p.is_dir())
-        .map(|p| p.to_string_lossy().to_string())
+        .map(|p| short_path(&p))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn parses_hires() {
+        let t = "Plan here.\nHIRE Sam: UI designer.\n- hire Ivy: Copywriter\nASSIGN Sam: Mock up the page.";
+        let (rest, h) = parse_hires(t);
+        assert_eq!(h, vec![("Sam".to_string(), "UI designer".to_string()), ("Ivy".to_string(), "Copywriter".to_string())]);
+        assert_eq!(rest, "Plan here.\nASSIGN Sam: Mock up the page.");
+        assert_eq!(kind_for_role("Designer").key, "designer");
+        assert_eq!(kind_for_role("coder").key, "coder");
+        assert_eq!(kind_for_role("Copywriter").key, "writer");
+        assert_eq!(kind_for_role("Accountant").key, "custom");
+    }
+
+    #[test]
+    fn hides_home_folder() {
+        let home = dirs::home_dir().unwrap();
+        let p = home.join("Arcane-Index").join("skills");
+        let short = short_path(&p);
+        assert!(!short.contains(&*home.to_string_lossy()), "{short}");
+        assert_eq!(expand_path(&short), p);
+        assert_eq!(expand_path("/opt/x"), PathBuf::from("/opt/x"));
+    }
+
     #[test]
     fn parses_folded_description() {
         let t = "---\nname: critique\ndescription: >\n  Finds flaws.\n  Triggers on: x\n---\n# Body\nText";

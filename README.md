@@ -13,6 +13,11 @@ A desktop app for building teams of Claude agents and watching them work in a 2D
   straight onto an agent's desk.
 - **Managers.** A Manager plans the office's project in the meeting room, then hands each
   teammate their part. Leave the manager's task empty to plan the office project.
+  When the project needs a role nobody on the team covers, the manager hires someone into a
+  free desk (up to 3 per plan); the new hire walks in from the meeting room and gets their
+  assignment. Untick "Can hire teammates" on a manager to turn this off.
+- **A model per agent.** Choose each agent's model (Opus, Sonnet or Haiku 5.5) and effort
+  when you hire or edit them. People a manager hires use the manager's model.
 - **Tasks, hand-offs and chat.** Give an agent a task or chat with it. A finished task can
   be passed to a teammate automatically; you see a paper plane fly between desks.
 - **More offices.** Click **+ New office** to open up to 4 offices, each with its own
@@ -40,8 +45,8 @@ To use Claude, open **Settings** and paste an Anthropic API key from
 console.anthropic.com. You can also set the `ANTHROPIC_API_KEY` environment variable
 instead. The key in Settings is saved in plain text in the app's data file.
 
-- **Model:** Claude Opus 5.5 by default. Sonnet 5.5 and Haiku 5.5 can be picked in Settings.
-- **Effort:** medium by default.
+- **Model and effort:** set per agent in the hire and edit dialog. Opus 5.5 and medium
+  effort by default.
 - **Web search:** agents with "Web search" ticked can search the web; the sources they used are listed under the result.
 
 ## Full skill text
