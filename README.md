@@ -7,6 +7,8 @@ Agents can run on Claude, GPT, Gemini, Grok or a local Ollama model.
 
 ## What it does
 
+- **Results in the format you need.** Word, PDF, Excel, CSV, web pages, Markdown or a code
+  file in any of 50+ languages, picked per agent or per task.
 - **A small office for your agents.** Each office is an open floor plan with a work area of 8
   desks, a meeting area, a recreation area (arcade, ping pong, coffee bar), a rest area (sofa,
   bookshelf, beanbags) and a server room. Agents walk between them as they work and take breaks when
@@ -243,8 +245,27 @@ sent to its provider along with the task.
 
 ### 11. Outputs
 
-Every finished task is saved as a file. Code blocks in a reply (HTML, Python and so on) are also
-saved as their own files with the right extension.
+Every finished task is saved as a file. Pick the type under **Result file** when you hire or
+edit an agent:
+
+- **Documents and data**: Markdown (`.md`, the default), plain text (`.txt`), web page
+  (`.html`), Word (`.docx`), PDF (`.pdf`), CSV (`.csv`) and Excel (`.xlsx`). For Word, PDF and
+  web pages the agent writes headings, lists and tables, and the app lays them out. For CSV and
+  Excel, each table in the reply becomes the sheet (Excel gets one sheet per table).
+- **Code**: Python, JavaScript, TypeScript, JSX/TSX, CSS, Sass, Vue, Rust, Go, Java, Kotlin,
+  Swift, C, C++, C#, F#, Visual Basic, Ruby, PHP, Perl, Lua, R, Julia, Dart, Scala, Haskell,
+  Elixir, Erlang, Clojure, OCaml, Zig, Nim, Objective-C, Assembly, Solidity, GDScript, shell,
+  PowerShell, batch, SQL, JSON, YAML, TOML, XML, INI, SVG, LaTeX, Dockerfile, Terraform, GraphQL,
+  Protocol Buffers and Jupyter notebooks. The agent replies with the whole file and the app
+  saves the code itself.
+
+A single task can ask for something else: "Write the launch plan **as a PDF**", "Export the
+prices **to Excel**" or "Write a scraper **in Python**" saves that task in that format.
+
+Code blocks in a reply are also saved as their own files with the right extension. An agent can
+name a file by putting the name on the block's first line (```` ```report.csv ````); a block named
+`.docx`, `.pdf` or `.xlsx` is turned into that kind of file. Word, PDF and Excel files open in
+their own apps: press **Open** in the viewer.
 
 Open the **Outputs** tab to see them, newest first. Click one to read it in the app, then:
 

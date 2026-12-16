@@ -3,6 +3,7 @@
 
 mod api;
 mod data;
+mod export;
 mod scene;
 
 use api::{Ev, Outcome, Req};
@@ -682,7 +683,7 @@ impl App {
 
     // ---------- prompts ----------
 
-    fn system_for(&self, a: &Agent, chat: bool) -> String {
+    fn system_for(&self, a: &Agent, chat: bool, fmt: &str) -> String {
         let office = self.office_ref(&a.office);
         let mut s = format!("You are {}, the {} on a small AI team in Agent Studio. {}\n", a.name, a.role, a.ins);
         if let Some(o) = office.filter(|o| !o.project.trim().is_empty()) {
@@ -768,7 +769,8 @@ impl App {
             }
             s.push_str("\nYou are chatting with the person who runs the company. Reply in character, conversationally and briefly, in plain text.");
         } else {
-            s.push_str("\nReply with the finished work only, in plain text. Short headings and dashes for lists are fine; no markdown symbols such as ** or #.");
+            s.push('\n');
+            s.push_str(&export::prompt_for(fmt));
         }
         s
     }
@@ -878,7 +880,7 @@ impl App {
             key: self.key_for(provider),
             model,
             effort: if a.effort.trim().is_empty() { self.store.settings.effort.clone() } else { a.effort.clone() },
-            system: self.system_for(&a, s.chat),
+            system: self.system_for(&a, s.chat, export::pick(&a.fmt, &s.task)),
             messages,
             web: a.web && !s.chat && anthropic,
             cancel: cancel.clone(),
@@ -1139,7 +1141,7 @@ impl App {
         let a = a.clone();
         let office_name = self.office_name(&a.office);
         let topic = if a.task.trim().is_empty() { self.office_ref(&a.office).map(|o| o.project.clone()).unwrap_or_default() } else { a.task.clone() };
-        let files = match data::save_output(&a.name, &a.role, &office_name, &topic, &a.out, a.demo) {
+        let files = match data::save_output(&a.name, &a.role, &office_name, &topic, &a.out, a.demo, export::pick(&a.fmt, &a.task)) {
             Ok(v) => v.iter().filter_map(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()).collect(),
             Err(e) => {
                 self.out_note = format!("Couldn't save {}'s result: {e}", a.name);
@@ -1785,6 +1787,17 @@ impl App {
             Err(_) => "This file isn't in the outputs folder any more.".to_string(),
         };
         let ext = name.rsplit('.').next().unwrap_or("").to_lowercase();
+        let kind = match ext.as_str() {
+            "docx" => Some("a Word document"),
+            "xlsx" => Some("an Excel workbook"),
+            "pdf" => Some("a PDF"),
+            "zip" | "png" | "jpg" | "jpeg" | "gif" | "webp" => Some("a file this viewer can't show"),
+            _ => None,
+        };
+        let text = match kind {
+            Some(k) if std::fs::metadata(path).is_ok() => format!("This is {k}. Press Open to see it in its app, or Show in folder to find the file."),
+            _ => text,
+        };
         let code = !matches!(ext.as_str(), "md" | "txt");
         self.viewer = Some(Viewer { path: path.to_path_buf(), name, text, code, note: String::new() });
     }
@@ -2639,7 +2652,7 @@ impl App {
         let screen = ctx.content_rect();
         let width = (screen.width() - 60.0).min(980.0);
         // the skill list gives up height first, so the buttons stay on short screens
-        let lib_h = (screen.height() - 650.0).clamp(90.0, 270.0);
+        let lib_h = (screen.height() - 690.0).clamp(80.0, 270.0);
         let modal = egui::Modal::new(Id::unique("hire")).show(ctx, |ui| {
             ui.set_width(width);
             let t = if d.editing.is_some() { format!("Edit {}", d.draft.name) } else { format!("Hire an agent for {}", self.cur_office().name) };
@@ -2893,6 +2906,26 @@ impl App {
                     if cb.on_disabled_hover_text("Connect a second brain in the server room first: click the server room on the floor").changed() {
                         d.draft.no_brain = !use_brain;
                     }
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Result file").font(scene::semi(14.0)));
+                        egui::ComboBox::from_id_salt("dfmt").width(200.0).height(360.0).selected_text(export::label(&d.draft.fmt)).show_ui(ui, |ui| {
+                            ui.label(RichText::new("Documents and data").small().color(MUTED));
+                            for (e, l) in export::DOC_FORMATS {
+                                let cur = export::norm(&d.draft.fmt) == *e;
+                                if ui.selectable_label(cur, *l).clicked() {
+                                    d.draft.fmt = if *e == "md" { String::new() } else { e.to_string() };
+                                }
+                            }
+                            ui.separator();
+                            ui.label(RichText::new("Code").small().color(MUTED));
+                            for (e, l, _) in export::CODE_FORMATS {
+                                if ui.selectable_label(d.draft.fmt == *e, *l).clicked() {
+                                    d.draft.fmt = e.to_string();
+                                }
+                            }
+                        });
+                        ui.label(RichText::new("A task can ask for another, e.g. \"as a PDF\" or \"in Python\".").small().color(MUTED));
+                    });
                     if d.draft.kind == "manager" {
                         let mut can = !d.draft.no_hire;
                         if ui.checkbox(&mut can, "Can hire teammates when the project needs a role nobody covers").changed() {

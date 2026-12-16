@@ -48,6 +48,8 @@ pub struct Agent {
     pub out_files: Vec<String>,
     /// True stops this agent from looking things up in the second brain.
     pub no_brain: bool,
+    /// File format for results (an extension from export.rs); empty means Markdown.
+    pub fmt: String,
 }
 
 impl Default for Agent {
@@ -81,6 +83,7 @@ impl Default for Agent {
             no_hire: false,
             out_files: vec![],
             no_brain: false,
+            fmt: String::new(),
         }
     }
 }
@@ -529,57 +532,28 @@ pub fn safe_name(s: &str, max: usize) -> String {
     t.trim_end_matches(['.', ' ']).to_string()
 }
 
-fn ext_for(lang: &str) -> &'static str {
-    match lang.trim().to_lowercase().as_str() {
-        "html" | "htm" => "html",
-        "css" => "css",
-        "js" | "javascript" | "jsx" => "js",
-        "ts" | "typescript" | "tsx" => "ts",
-        "py" | "python" => "py",
-        "rs" | "rust" => "rs",
-        "json" => "json",
-        "sh" | "bash" | "shell" | "zsh" => "sh",
-        "ps1" | "powershell" => "ps1",
-        "sql" => "sql",
-        "csv" => "csv",
-        "md" | "markdown" => "md",
-        "xml" => "xml",
-        "yaml" | "yml" => "yml",
-        "java" => "java",
-        "c" => "c",
-        "cpp" | "c++" => "cpp",
-        "cs" | "csharp" => "cs",
-        "go" => "go",
-        "svg" => "svg",
-        _ => "txt",
-    }
+/// Code blocks fenced with ``` in a reply, as (file name if the fence names one, extension, code).
+pub fn code_blocks(text: &str) -> Vec<(Option<String>, &'static str, String)> {
+    crate::export::fences(text)
+        .into_iter()
+        .filter_map(|(info, code)| {
+            let name = crate::export::fence_name(&info);
+            let lang = info.split_whitespace().next().unwrap_or("");
+            let ext = match &name {
+                Some(n) => crate::export::ext_for(n.rsplit('.').next().unwrap_or("")),
+                None => crate::export::ext_for(lang),
+            };
+            let keep = if name.is_some() { !code.trim().is_empty() } else { code.trim().len() >= 40 };
+            keep.then_some((name, ext, code))
+        })
+        .collect()
 }
 
-/// Code blocks fenced with ``` in a reply, as (extension, code).
-pub fn code_blocks(text: &str) -> Vec<(&'static str, String)> {
-    let mut out = vec![];
-    let mut cur: Option<(&'static str, Vec<&str>)> = None;
-    for line in text.lines() {
-        let t = line.trim_start();
-        if let Some(rest) = t.strip_prefix("```") {
-            match cur.take() {
-                Some((ext, body)) => {
-                    let code = body.join("\n");
-                    if code.trim().len() >= 40 {
-                        out.push((ext, code));
-                    }
-                }
-                None => cur = Some((ext_for(rest), vec![])),
-            }
-        } else if let Some((_, body)) = cur.as_mut() {
-            body.push(line);
-        }
-    }
-    out
-}
-
-/// Saves a finished task: the whole reply as Markdown, plus each code block as its own file.
-pub fn save_output(agent: &str, role: &str, office: &str, task: &str, text: &str, demo: bool) -> std::io::Result<Vec<PathBuf>> {
+/// Saves a finished task in the format picked for it (see export.rs), plus each code block
+/// as its own file. A block whose opening line names a file is saved under that name.
+pub fn save_output(agent: &str, role: &str, office: &str, task: &str, text: &str, demo: bool, fmt: &str) -> std::io::Result<Vec<PathBuf>> {
+    use crate::export;
+    let fmt = export::norm(fmt);
     let dir = outputs_dir();
     std::fs::create_dir_all(&dir)?;
     let topic = safe_name(task.lines().next().unwrap_or(""), 40);
@@ -598,18 +572,67 @@ pub fn save_output(agent: &str, role: &str, office: &str, task: &str, text: &str
         let (stem, ext) = name.rsplit_once('.').map(|(a, b)| (a.to_string(), format!(".{b}"))).unwrap_or((name.clone(), String::new()));
         (2..).map(|i| dir.join(format!("{stem} ({i}){ext}"))).find(|p| !p.exists()).unwrap()
     };
+    let blocks = code_blocks(text);
+    // the block the main file is made from, when the format is code (or a whole html page / csv)
+    let main_block = blocks.iter().position(|(name, ext, code)| {
+        name.is_none()
+            && *ext == fmt
+            && match fmt {
+                "html" => code.to_lowercase().contains("<html") || code.to_lowercase().contains("<!doctype"),
+                "csv" => true,
+                f => export::is_code(f),
+            }
+    });
+    let main_block = main_block.or_else(|| if export::is_code(fmt) { blocks.iter().position(|b| b.0.is_none()) } else { None });
+    let title = if task.trim().is_empty() { format!("{agent}, {role}") } else { task.trim().lines().next().unwrap_or("").to_string() };
+    let byline = format!("By {agent}, {role}, in {office}");
+    let bytes: Vec<u8> = match main_block {
+        Some(i) => {
+            let code = &blocks[i].2;
+            if fmt == "csv" { format!("\u{feff}{}\n", code.trim_end()).into_bytes() } else { format!("{}\n", code.trim_end()).into_bytes() }
+        }
+        None if export::is_code(fmt) => format!("{}\n", text.trim_end()).into_bytes(),
+        None => {
+            let head = if task.trim().is_empty() { String::new() } else { format!("# {}\n\n", task.trim()) };
+            match fmt {
+                "csv" | "xlsx" => export::render(fmt, &title, text),
+                "md" => format!("{head}{byline}\n\n{text}\n").into_bytes(),
+                _ => export::render(fmt, &title, &format!("{head}*{byline}*\n\n{text}\n")),
+            }
+        }
+    };
     let mut saved = vec![];
-    let head = if task.trim().is_empty() { String::new() } else { format!("# {}\n\n", task.trim()) };
-    let md = format!("{head}By {agent}, {role}, in {office}\n\n{text}\n");
-    let p = unique(format!("{base}.md"));
-    std::fs::write(&p, md)?;
+    let p = unique(format!("{base}.{fmt}"));
+    std::fs::write(&p, bytes)?;
     saved.push(p);
-    for (i, (ext, code)) in code_blocks(text).into_iter().enumerate() {
-        let p = unique(format!("{base} - {}.{ext}", i + 1));
-        std::fs::write(&p, code + "\n")?;
+    for (i, (name, ext, code)) in blocks.into_iter().enumerate() {
+        if Some(i) == main_block || (name.is_none() && ext == fmt && !export::is_code(fmt) && fmt != "html") {
+            continue;
+        }
+        let (p, data) = match name {
+            Some(n) => {
+                let n = safe_file(&n);
+                let ext = n.rsplit('.').next().unwrap_or("").to_lowercase();
+                let data = match ext.as_str() {
+                    "docx" | "pdf" | "xlsx" => export::render(&ext, n.rsplit_once('.').map(|x| x.0).unwrap_or(&n), &code),
+                    _ => format!("{}\n", code.trim_end()).into_bytes(),
+                };
+                (unique(format!("{base} - {n}")), data)
+            }
+            None => (unique(format!("{base} - {}.{ext}", i + 1)), format!("{code}\n").into_bytes()),
+        };
+        std::fs::write(&p, data)?;
         saved.push(p);
     }
     Ok(saved)
+}
+
+/// A file name an agent gave, made safe for the outputs folder.
+fn safe_file(n: &str) -> String {
+    let n: String = n.chars().map(|c| if c.is_control() || "<>:\"/\\|?*".contains(c) { '_' } else { c }).collect();
+    let n = n.trim().trim_matches('.').to_string();
+    let n: String = n.chars().take(80).collect();
+    if n.is_empty() { "file.txt".into() } else { n }
 }
 
 /// Saved outputs, newest first.
@@ -1064,7 +1087,7 @@ mod tests {
         let t = "Here:\n```html\n<!doctype html><html><body>Hello there, world!</body></html>\n```\nand ```py\nx\n```";
         let b = code_blocks(t);
         assert_eq!(b.len(), 1);
-        assert_eq!(b[0].0, "html");
+        assert_eq!(b[0].1, "html");
     }
 
     #[test]
