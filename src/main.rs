@@ -356,6 +356,17 @@ impl App {
         });
     }
 
+    /// Ingesting new data into the second brain: the task names /wiki-ingest or /autoresearch,
+    /// or the agent has one of those skills loaded. Only then do agents walk to the server room;
+    /// looking notes up happens without the walk.
+    fn ingests(&self, a: &Agent, task: &str) -> bool {
+        let hit = |s: &str| {
+            let l = s.to_lowercase();
+            l.contains("wiki-ingest") || l.contains("autoresearch")
+        };
+        hit(task) || a.skills.iter().any(|id| hit(id) || self.skill(id).map(|k| hit(&k.name)).unwrap_or(false))
+    }
+
     fn uses_brain(&self, a: &Agent) -> bool {
         self.brain.is_some() && !a.no_brain
     }
@@ -881,7 +892,7 @@ impl App {
         };
         api::spawn(req, self.tx.clone(), ctx.clone());
         let place = match data::kind(&a.kind).spot {
-            _ if self.uses_brain(&a) => Some(Place::Server),
+            _ if self.ingests(&a, &s.task) => Some(Place::Server),
             Spot::Library => Some(Place::Library),
             Spot::Whiteboard => Some(Place::Whiteboard),
             Spot::Meeting => Some(Place::Meeting),
@@ -1620,7 +1631,7 @@ impl App {
                     Phase::WalkOut | Phase::WalkBack => "On the move",
                     Phase::AtSpot if r.place == Some(Place::Meeting) => "Planning",
                     Phase::AtSpot if r.place == Some(Place::Library) => "Researching",
-                    Phase::AtSpot if r.place == Some(Place::Server) => "Searching notes",
+                    Phase::AtSpot if r.place == Some(Place::Server) => "Ingesting",
                     Phase::AtSpot => "Sketching",
                     Phase::Thinking => "Thinking",
                     Phase::Typing if r.chat => "Replying",
@@ -2517,7 +2528,7 @@ impl App {
         let spot = data::kind(&a.kind).spot;
         let mut st: Vec<(&str, &str)> = vec![("read", "Read brief")];
         match spot {
-            _ if self.uses_brain(a) => st.push(("spot", "Brain")),
+            _ if self.ingests(a, &a.task) => st.push(("spot", "Ingest")),
             Spot::Library => st.push(("spot", "Library")),
             Spot::Whiteboard => st.push(("spot", "Whiteboard")),
             Spot::Meeting => st.push(("spot", "Meeting")),

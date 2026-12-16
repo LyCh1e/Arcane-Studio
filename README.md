@@ -7,9 +7,9 @@ Agents can run on Claude, GPT, Gemini, Grok or a local Ollama model.
 
 ## What it does
 
-- **A small office for your agents.** Each office has a work area with 8 desks, a glass meeting
-  room, a recreation area (arcade, ping pong, coffee bar), a rest area (sofa, bookshelf,
-  beanbags) and a server room. Agents walk between them as they work and take breaks when
+- **A small office for your agents.** Each office is an open floor plan with a work area of 8
+  desks, a meeting area, a recreation area (arcade, ping pong, coffee bar), a rest area (sofa,
+  bookshelf, beanbags) and a server room. Agents walk between them as they work and take breaks when
   they're idle.
 - **Message every office at once.** The message bar at the bottom sends a task to one office,
   one agent or all offices. Managers plan and hand out the work, and replies come back in the bar.
@@ -225,9 +225,14 @@ folder of your notes, such as an Obsidian vault, a Logseq graph, or any folder o
 1. Click the server room, then **Connect a folder** and pick your notes folder.
 2. The app reads the notes (hidden folders such as `.obsidian` and `.git` are skipped). The
    server lights turn green and the room shows how many notes it found.
-3. From then on, before each task an agent walks to the server room console, finds the notes
-   that best match the task and uses them in its work. The notes it used are listed under the
+3. From then on, before each task an agent finds the notes that best match the task and uses
+   them in its work. This happens at its desk. The notes it used are listed under the
    result as **Note: ...**; click one to read it.
+
+Agents walk up to the server room console only when they're adding to the second brain: when
+the task mentions `/wiki-ingest` or `/autoresearch`, or the agent has a skill with one of those
+names. Their status then reads **Ingesting**. The app itself doesn't write to your notes; any
+writing is done by the agent's skill or tools.
 
 Use **Try a search** in the server room to see which notes an agent would pick for a task.
 **Read again** picks up notes you've added or changed. To keep one agent out of your notes,

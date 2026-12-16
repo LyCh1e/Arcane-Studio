@@ -13,7 +13,7 @@ pub const W: f32 = 1000.0;
 pub const H: f32 = 620.0;
 /// The server room sits above the work area, at negative y, so the office keeps its coordinates.
 pub const TOP: f32 = -160.0;
-/// Door from the work area up into the server room.
+/// Where agents walk up from the work area into the server room.
 const SR_DOOR: f32 = 400.0;
 const COLS: [f32; 4] = [78.5, 219.5, 360.5, 501.5];
 const ROWS: [f32; 2] = [196.0, 462.0];
@@ -245,7 +245,7 @@ impl Place {
             Place::Arcade => "Arcade break",
             Place::Sofa => "Resting on the sofa",
             Place::Beanbag => "Chilling on a beanbag",
-            Place::Server => "Searching the second brain",
+            Place::Server => "Adding to the second brain",
         }
     }
     fn door_y(self) -> f32 {
@@ -566,20 +566,14 @@ fn floors(p: &Painter, m: &Map, accent: Color32, t: f64) {
         p.circle_filled(c + vec2(ang.cos() * 91.0 * k, ang.sin() * 36.0 * k), 2.0 * k, light(accent, 0.4));
     }
     // soft shadow along the inside of walls
-    for (x0, y0, x1, y1) in [(8.0, 8.0, 572.0, 20.0), (628.0, 8.0, 992.0, 18.0), (628.0, 250.0, 992.0, 258.0), (628.0, 430.0, 992.0, 440.0)] {
-        vgrad(p, m.r(x0, y0, x1, y1), Color32::from_black_alpha(30), Color32::TRANSPARENT);
-    }
-    for (x0, y0, x1, y1) in [(8.0, 8.0, 18.0, 612.0), (628.0, 8.0, 636.0, 612.0)] {
+    vgrad(p, m.r(572.0, 8.0, 992.0, 18.0), Color32::from_black_alpha(30), Color32::TRANSPARENT);
+    for (x0, y0, x1, y1) in [(8.0, 8.0, 18.0, 612.0)] {
         hgrad(p, m.r(x0, y0, x1, y1), Color32::from_black_alpha(24), Color32::TRANSPARENT);
     }
 }
 
 fn walls(p: &Painter, m: &Map) {
     let k = m.k;
-    let wall = |x0: f32, y0: f32, x1: f32, y1: f32| {
-        p.line_segment([m.p(x0, y0), m.p(x1, y1)], Stroke::new(7.5 * k, WALL));
-        p.line_segment([m.p(x0, y0), m.p(x1, y1)], Stroke::new(1.6 * k, WALL_HI));
-    };
     let glass = |x0: f32, y0: f32, x1: f32, y1: f32| {
         p.line_segment([m.p(x0, y0), m.p(x1, y1)], Stroke::new(6.5 * k, Color32::from_rgb(214, 220, 230)));
         p.line_segment([m.p(x0, y0), m.p(x1, y1)], Stroke::new(4.0 * k, GLASS));
@@ -595,41 +589,22 @@ fn walls(p: &Painter, m: &Map) {
             p.line_segment([c - along * 1.2 * k, c + along * 1.2 * k], Stroke::new(6.5 * k, Color32::from_rgb(196, 202, 214)));
         }
     };
-    p.rect_stroke(m.r(8.0, 8.0, 992.0, 612.0), cr(m, 4.0), Stroke::new(8.5 * k, WALL), StrokeKind::Middle);
-    p.rect_stroke(m.r(8.0, 8.0, 992.0, 612.0), cr(m, 4.0), Stroke::new(1.6 * k, WALL_HI), StrokeKind::Middle);
+    // open floor plan: one outer wall around the whole L-shaped floor, no walls inside
+    let outline: Vec<Pos2> = [(8.0, TOP + 8.0), (572.0, TOP + 8.0), (572.0, 8.0), (992.0, 8.0), (992.0, 612.0), (8.0, 612.0)].iter().map(|(x, y)| m.p(*x, *y)).collect();
+    p.add(Shape::closed_line(outline.clone(), Stroke::new(8.5 * k, WALL)));
+    p.add(Shape::closed_line(outline, Stroke::new(1.6 * k, WALL_HI)));
     for (y0, y1) in LEFT_WINDOWS {
         glass(8.0, y0, 8.0, y1);
     }
     for (y0, y1) in [(40.0, 100.0), (130.0, 220.0), (450.0, 520.0), (540.0, 590.0)] {
         glass(992.0, y0, 992.0, y1);
     }
-    // the server room above the work area, with a door between them
-    p.rect_stroke(m.r(8.0, TOP + 8.0, 572.0, 8.0), cr(m, 4.0), Stroke::new(8.5 * k, WALL), StrokeKind::Middle);
-    p.rect_stroke(m.r(8.0, TOP + 8.0, 572.0, 8.0), cr(m, 4.0), Stroke::new(1.6 * k, WALL_HI), StrokeKind::Middle);
-    let (d0, d1) = (SR_DOOR - 20.0, SR_DOOR + 20.0);
-    p.line_segment([m.p(d0 + 2.0, 8.0), m.p(d1 - 2.0, 8.0)], Stroke::new(10.0 * k, Color32::from_rgb(214, 218, 226)));
-    for x in [d0, d1] {
-        p.circle_filled(m.p(x, 8.0), 4.0 * k, WALL);
+    for (x0, x1) in [(660.0, 780.0), (880.0, 960.0)] {
+        glass(x0, 8.0, x1, 8.0);
     }
-    p.line_segment([m.p(d1, 8.0), m.p(d1 - 22.0, -12.0)], Stroke::new(2.5 * k, Color32::from_rgb(150, 156, 172)));
-    p.add(Shape::dashed_line(&[m.p(d1 - 22.0, -12.0), m.p(d0, 6.0)], Stroke::new(0.8 * k, a(WALL, 0.4)), 2.0 * k, 2.0 * k));
-    wall(572.0, 8.0, 572.0, 285.0);
-    wall(572.0, 385.0, 572.0, 612.0);
-    glass(628.0, 8.0, 628.0, 180.0);
-    glass(628.0, 230.0, 628.0, 250.0);
-    glass(628.0, 250.0, 992.0, 250.0);
-    wall(628.0, 250.0, 628.0, 290.0);
-    wall(628.0, 410.0, 628.0, 430.0);
-    wall(628.0, 430.0, 992.0, 430.0);
-    wall(628.0, 430.0, 628.0, 470.0);
-    wall(628.0, 520.0, 628.0, 612.0);
-    for (x, y) in [(572.0, 285.0), (572.0, 385.0), (628.0, 290.0), (628.0, 410.0), (628.0, 470.0), (628.0, 520.0)] {
-        p.circle_filled(m.p(x, y), 4.0 * k, WALL);
-    }
-    // open doors: thin door leaves swung against the wall
-    for (x, y0, y1) in [(628.0, 180.0, 205.0), (628.0, 470.0, 495.0)] {
-        p.line_segment([m.p(x, y0), m.p(x + 22.0, y1 - 2.0)], Stroke::new(2.5 * k, Color32::from_rgb(190, 160, 120)));
-        p.add(Shape::dashed_line(&[m.p(x + 22.0, y1 - 2.0), m.p(x, y1 + 20.0)], Stroke::new(0.8 * k, a(WALL, 0.4)), 2.0 * k, 2.0 * k));
+    // structural columns where the old walls met, so the open floor still reads as zones
+    for (x, y) in [(572.0, 8.0), (572.0, 612.0), (628.0, 250.0), (628.0, 430.0), (992.0, 250.0), (992.0, 430.0)] {
+        p.rect_filled(Rect::from_center_size(m.p(x, y), vec2(9.0, 9.0) * k), cr(m, 1.5), WALL);
     }
 }
 
