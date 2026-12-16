@@ -36,12 +36,15 @@ pub struct Req {
     pub cancel: Arc<AtomicBool>,
     /// Text streamed instead of calling Claude (no API key).
     pub demo: Option<String>,
+    /// Command-line tool for subscription providers (Claude Code, Codex, Gemini CLI).
+    pub cli: Option<std::path::PathBuf>,
 }
 
 pub fn spawn(req: Req, tx: Sender<Ev>, ctx: eframe::egui::Context) {
     std::thread::spawn(move || {
         let result = match req.demo.clone() {
             Some(t) => demo(&req, &t, &tx, &ctx),
+            None if req.cli.is_some() => call_cli(&req, &tx, &ctx),
             None if req.provider == "anthropic" => call(&req, &tx, &ctx),
             None => call_compat(&req, &tx, &ctx),
         };
@@ -299,4 +302,243 @@ pub fn list_models(provider: String, base: String, key: String, tx: Sender<Ev>, 
         let _ = tx.send(Ev::Models { provider, result });
         ctx.request_repaint();
     });
+}
+
+/// Puts the instructions and the conversation into one prompt, since the command-line
+/// tools take a single message.
+fn cli_prompt(req: &Req) -> String {
+    let mut p = format!("{}\n\n", req.system.trim());
+    if req.messages.len() > 1 {
+        p.push_str("Conversation so far:\n\n");
+        for (u, t) in &req.messages[..req.messages.len() - 1] {
+            p.push_str(if *u { "User: " } else { "You: " });
+            p.push_str(t.trim());
+            p.push_str("\n\n");
+        }
+        p.push_str("Reply to the user's latest message:\n\n");
+    }
+    if let Some((_, t)) = req.messages.last() {
+        p.push_str(t.trim());
+    }
+    p
+}
+
+/// Runs Claude Code, the Codex CLI or the Gemini CLI, which use the subscription you
+/// signed in with. The prompt goes in on stdin; the reply comes back on stdout.
+fn call_cli(req: &Req, tx: &Sender<Ev>, ctx: &eframe::egui::Context) -> Result<Outcome, String> {
+    use std::io::{Read, Write};
+    use std::process::{Command, Stdio};
+    let prov = crate::data::provider(&req.provider);
+    let name = prov.short;
+    let exe = req.cli.clone().unwrap_or_default();
+    let dir = crate::data::cli_workdir();
+    let last_file = dir.join(format!("codex-reply-{}.txt", req.run));
+    let model = req.model.trim();
+    let mut cmd = Command::new(&exe);
+    match prov.key {
+        "claude-code" => {
+            cmd.args(["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages"]);
+            // agents only write text: ask-first mode, with editing and shell tools turned off
+            cmd.args(["--permission-mode", "default", "--disallowedTools", "Bash,Edit,Write,NotebookEdit"]);
+            if !model.is_empty() {
+                cmd.args(["--model", model]);
+            }
+        }
+        "codex" => {
+            cmd.args(["exec", "--skip-git-repo-check", "--sandbox", "read-only", "--color", "never", "--output-last-message"]);
+            cmd.arg(&last_file);
+            if !model.is_empty() {
+                cmd.args(["-m", model]);
+            }
+            cmd.arg("-");
+        }
+        _ => {
+            if !model.is_empty() {
+                cmd.args(["-m", model]);
+            }
+        }
+    }
+    cmd.current_dir(&dir).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // no console window
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("Couldn't start {name} ({}): {e}", exe.display()))?;
+    let prompt = cli_prompt(req);
+    let mut stdin = child.stdin.take().ok_or("no stdin")?;
+    std::thread::spawn(move || {
+        let _ = stdin.write_all(prompt.as_bytes());
+    });
+    let mut err_pipe = child.stderr.take().ok_or("no stderr")?;
+    let err_thread = std::thread::spawn(move || {
+        let mut e = String::new();
+        let _ = err_pipe.read_to_string(&mut e);
+        e
+    });
+    let out = child.stdout.take().ok_or("no stdout")?;
+    let (ltx, lrx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for line in BufReader::new(out).lines() {
+            let Ok(line) = line else { break };
+            if ltx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut text = String::new();
+    let mut result: Option<String> = None;
+    let mut failure: Option<String> = None;
+    let mut last = Instant::now();
+    loop {
+        if req.cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = std::fs::remove_file(&last_file);
+            return Err("Stopped.".into());
+        }
+        let line = match lrx.recv_timeout(Duration::from_millis(200)) {
+            Ok(l) => l,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(_) => break,
+        };
+        if prov.key == "claude-code" {
+            let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+            match v["type"].as_str() {
+                Some("stream_event") => {
+                    let e = &v["event"];
+                    if e["type"] == "content_block_delta" && e["delta"]["type"] == "text_delta" {
+                        text.push_str(e["delta"]["text"].as_str().unwrap_or(""));
+                    } else if e["type"] == "content_block_start" && e["content_block"]["type"] == "text" && !text.is_empty() && !text.ends_with('\n') {
+                        text.push_str("\n\n");
+                    }
+                }
+                Some("result") => {
+                    let r = v["result"].as_str().unwrap_or("").to_string();
+                    if v["is_error"].as_bool().unwrap_or(false) {
+                        failure = Some(if r.is_empty() { v["subtype"].as_str().unwrap_or("unknown error").to_string() } else { r });
+                    } else {
+                        result = Some(r);
+                    }
+                }
+                _ => continue,
+            }
+        } else {
+            text.push_str(&line);
+            text.push('\n');
+        }
+        if last.elapsed() > Duration::from_millis(80) && !text.trim().is_empty() {
+            last = Instant::now();
+            let _ = tx.send(Ev::Text { run: req.run, text: text.trim_end().to_string() });
+            ctx.request_repaint();
+        }
+    }
+    let status = child.wait().map_err(|e| format!("{name} stopped unexpectedly: {e}"))?;
+    let stderr = err_thread.join().unwrap_or_default();
+    if prov.key == "codex" {
+        if let Ok(t) = std::fs::read_to_string(&last_file) {
+            if !t.trim().is_empty() {
+                result = Some(t);
+            }
+        }
+        let _ = std::fs::remove_file(&last_file);
+    }
+    let signin = match prov.key {
+        "claude-code" => "Run \"claude\" once in a terminal and sign in with your Claude account.",
+        "codex" => "Run \"codex\" once in a terminal and choose Sign in with ChatGPT.",
+        _ => "Run \"gemini\" once in a terminal and choose Sign in with Google.",
+    };
+    if let Some(f) = failure {
+        return Err(format!("{name}: {f}"));
+    }
+    let text = result.filter(|r| !r.trim().is_empty()).unwrap_or(text).trim().to_string();
+    if !status.success() || text.is_empty() {
+        let tail: String = stderr.trim().chars().rev().take(500).collect::<Vec<_>>().into_iter().rev().collect();
+        let why = if tail.is_empty() { format!("it exited with {status}") } else { tail };
+        return Err(format!("{name} didn't reply: {why}\n\nIf you haven't signed in yet: {signin}"));
+    }
+    let _ = tx.send(Ev::Text { run: req.run, text: text.clone() });
+    Ok(Outcome { text, sources: vec![], demo: false })
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// Writes a stand-in for a command-line tool that prints what the real one would.
+    fn fake(dir: &std::path::Path, name: &str, body: &str) -> std::path::PathBuf {
+        let p = dir.join(name);
+        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+
+    fn run(provider: &str, exe: std::path::PathBuf, model: &str) -> Result<Outcome, String> {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let req = Req {
+            run: 7,
+            provider: provider.into(),
+            base: String::new(),
+            key: String::new(),
+            model: model.into(),
+            effort: "medium".into(),
+            system: "You are Zoe, a researcher.".into(),
+            messages: vec![(true, "Hi".into()), (false, "Hello!".into()), (true, "Name three planets".into())],
+            web: false,
+            cancel: Arc::new(AtomicBool::new(false)),
+            demo: None,
+            cli: Some(exe),
+        };
+        call_cli(&req, &tx, &eframe::egui::Context::default())
+    }
+
+    #[test]
+    fn runs_subscription_tools() {
+        let dir = std::env::temp_dir().join(format!("as-cli-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Claude Code: stream-json events, then a result line; the prompt must arrive on stdin
+        let claude = fake(&dir, "claude", r#"
+cat > "$0.in"
+grep -q "Name three planets" "$0.in" || exit 3
+grep -q "You are Zoe" "$0.in" || exit 4
+[ "$1" = "-p" ] || exit 5
+echo '{"type":"system","subtype":"init"}'
+echo '{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"text"}}}'
+echo '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Mercury, "}}}'
+echo '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Venus, Earth"}}}'
+echo '{"type":"result","subtype":"success","is_error":false,"result":"Mercury, Venus, Earth"}'"#);
+        assert_eq!(run("claude-code", claude.clone(), "claude-opus-5-5").unwrap().text, "Mercury, Venus, Earth");
+        // Codex: progress on stdout, final reply in the --output-last-message file
+        let codex = fake(&dir, "codex", r#"
+cat > /dev/null
+while [ $# -gt 0 ]; do [ "$1" = "--output-last-message" ] && out="$2"; shift; done
+echo "thinking..."
+printf 'Mars, Jupiter, Saturn' > "$out""#);
+        assert_eq!(run("codex", codex, "").unwrap().text, "Mars, Jupiter, Saturn");
+        // Gemini CLI: plain text on stdout
+        let gemini = fake(&dir, "gemini", "cat > /dev/null\necho 'Uranus, Neptune,'\necho 'Pluto (dwarf)'");
+        assert_eq!(run("gemini-cli", gemini, "").unwrap().text, "Uranus, Neptune,\nPluto (dwarf)");
+        // not signed in: the error says how to fix it
+        let broken = fake(&dir, "gemini2", "cat > /dev/null\necho 'Please sign in' >&2\nexit 1");
+        let e = run("gemini-cli", broken, "").err().unwrap();
+        assert!(e.contains("Please sign in") && e.contains("Sign in with Google"), "{e}");
+        // Claude Code reporting an error result
+        let err = fake(&dir, "claude2", "cat > /dev/null\necho '{\"type\":\"result\",\"is_error\":true,\"result\":\"Invalid API key · Please run /login\"}'");
+        assert!(run("claude-code", err, "").err().unwrap().contains("Please run /login"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn builds_one_prompt() {
+        let req_msgs = vec![(true, "Hi".to_string()), (false, "Hello!".to_string()), (true, "Go".to_string())];
+        let req = Req {
+            run: 1, provider: "codex".into(), base: String::new(), key: String::new(), model: String::new(), effort: String::new(),
+            system: "Rules".into(), messages: req_msgs, web: false, cancel: Arc::new(AtomicBool::new(false)), demo: None, cli: None,
+        };
+        let p = cli_prompt(&req);
+        assert!(p.starts_with("Rules\n\nConversation so far:"));
+        assert!(p.contains("User: Hi") && p.contains("You: Hello!") && p.ends_with("Go"));
+    }
 }

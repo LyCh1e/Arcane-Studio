@@ -200,6 +200,8 @@ struct App {
     logo: Option<egui::TextureHandle>,
     /// Result of the last "Load models" per provider.
     model_notes: HashMap<String, String>,
+    /// Where each subscription tool (Claude Code, Codex, Gemini CLI) was found, if anywhere.
+    clis: HashMap<String, Option<std::path::PathBuf>>,
     side_tab: Side,
     /// A short message in the top bar, until the given time.
     toast: Option<(String, f64)>,
@@ -255,6 +257,7 @@ impl App {
             skills: vec![],
             skills_note: String::new(),
             model_notes: HashMap::new(),
+            clis: Self::detect_clis(),
             side_tab: Side::Team,
             toast: None,
             outputs: vec![],
@@ -356,6 +359,19 @@ impl App {
         }
     }
 
+    fn detect_clis() -> HashMap<String, Option<std::path::PathBuf>> {
+        data::PROVIDERS.iter().filter(|p| !p.cli.is_empty()).map(|p| (p.key.to_string(), data::find_cli(p.cli))).collect()
+    }
+
+    fn is_cli(provider: &str) -> bool {
+        !data::provider(provider).cli.is_empty()
+    }
+
+    /// Providers that pick from the built-in Claude model list.
+    fn claude_models(provider: &str) -> bool {
+        provider == "anthropic" || provider == "claude-code"
+    }
+
     fn base_for(&self, provider: &str) -> String {
         let p = data::provider(provider);
         if p.key == "ollama" && !self.store.settings.ollama_url.trim().is_empty() {
@@ -371,6 +387,8 @@ impl App {
         let p = data::provider(provider);
         if p.key == "ollama" {
             self.store.settings.models.get("ollama").map(|m| !m.is_empty()).unwrap_or(false)
+        } else if !p.cli.is_empty() {
+            self.clis.get(p.key).map(|c| c.is_some()).unwrap_or(false)
         } else {
             !self.key_for(p.key).is_empty()
         }
@@ -463,7 +481,7 @@ impl App {
             .find(|nm| !self.store.agents.iter().any(|a| a.name == **nm))
             .map(|s| s.to_string())
             .unwrap_or_else(|| format!("Agent {}", n + 1));
-        Agent {
+        let mut a = Agent {
             id: new_id(salt),
             name,
             kind: k.key.into(),
@@ -482,7 +500,17 @@ impl App {
             model: self.store.settings.model.clone(),
             effort: self.store.settings.effort.clone(),
             ..Default::default()
+        };
+        // start new hires on a provider that works: Claude's API if set up, else the first ready one
+        if !self.ready("anthropic") {
+            if let Some(p) = data::PROVIDERS.iter().find(|p| self.ready(p.key)) {
+                a.provider = p.key.to_string();
+                if !Self::claude_models(p.key) {
+                    a.model = if Self::is_cli(p.key) { String::new() } else { self.store.settings.models.get(p.key).and_then(|m| m.first().cloned()).unwrap_or_default() };
+                }
+            }
         }
+        a
     }
 
     fn hire(&mut self, a: Agent) -> String {
@@ -753,8 +781,9 @@ impl App {
         };
         let provider = Self::provider_of(&a);
         let anthropic = provider == "anthropic";
-        let model = if a.model.trim().is_empty() && anthropic { self.store.settings.model.trim().to_string() } else { a.model.trim().to_string() };
-        let ready = self.ready(provider) && !model.is_empty();
+        let model = if a.model.trim().is_empty() && Self::claude_models(provider) { self.store.settings.model.trim().to_string() } else { a.model.trim().to_string() };
+        // the command-line tools have a default model, so an empty one is fine there
+        let ready = self.ready(provider) && (!model.is_empty() || Self::is_cli(provider));
         let pname = data::provider(provider).name;
         let demo = (!ready).then(|| {
             if s.chat {
@@ -775,6 +804,7 @@ impl App {
             web: a.web && !s.chat && anthropic,
             cancel: cancel.clone(),
             demo,
+            cli: self.clis.get(provider).cloned().flatten(),
         };
         api::spawn(req, self.tx.clone(), ctx.clone());
         let place = match data::kind(&a.kind).spot {
@@ -1800,11 +1830,15 @@ impl App {
                     let m = if a.model.is_empty() { self.store.settings.model.clone() } else { a.model.clone() };
                     let e = if a.effort.is_empty() { self.store.settings.effort.clone() } else { a.effort.clone() };
                     format!("{} · {e} effort", data::model_name(&m))
+                } else if pv == "claude-code" {
+                    let m = if a.model.is_empty() { self.store.settings.model.clone() } else { a.model.clone() };
+                    format!("Claude Code · {}", data::model_name(&m))
                 } else {
-                    let m = if a.model.is_empty() { "no model picked".to_string() } else { a.model.clone() };
+                    let none = if Self::is_cli(pv) { "default model" } else { "no model picked" };
+                    let m = if a.model.is_empty() { none.to_string() } else { a.model.clone() };
                     format!("{} · {m}", data::provider(pv).short)
                 };
-                let warn = !self.ready(pv) || (pv != "anthropic" && a.model.is_empty());
+                let warn = !self.ready(pv) || (pv != "anthropic" && !Self::is_cli(pv) && a.model.is_empty());
                 ui.label(RichText::new(if warn { format!("{line} · demo until set up") } else { line }).small().color(if warn { AMBER } else { MUTED }));
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| chip(ui, &st, col));
@@ -2309,14 +2343,16 @@ impl App {
                         });
                         if np != pv {
                             d.draft.provider = if np == "anthropic" { String::new() } else { np.clone() };
-                            d.draft.model = if np == "anthropic" {
+                            d.draft.model = if Self::claude_models(&np) {
                                 self.store.settings.model.clone()
+                            } else if Self::is_cli(&np) {
+                                String::new()
                             } else {
                                 self.store.settings.models.get(&np).and_then(|m| m.first().cloned()).unwrap_or_default()
                             };
                         }
                         ui.label(RichText::new("Model").font(scene::semi(14.0)));
-                        if anthropic {
+                        if Self::claude_models(pv) {
                             let cur = data::MODELS.iter().find(|m| m.0 == d.draft.model).map(|m| format!("{} · {}", m.1, m.2)).unwrap_or_else(|| d.draft.model.clone());
                             egui::ComboBox::from_id_salt("dmodel").width(220.0).selected_text(cur).show_ui(ui, |ui| {
                                 for (id, name, what) in data::MODELS {
@@ -2325,7 +2361,9 @@ impl App {
                             });
                         } else {
                             let list = self.store.settings.models.get(pv).cloned().unwrap_or_default();
-                            if list.is_empty() {
+                            if Self::is_cli(pv) {
+                                ui.add(TextEdit::singleline(&mut d.draft.model).desired_width(220.0).hint_text("empty = the tool's default"));
+                            } else if list.is_empty() {
                                 ui.add(TextEdit::singleline(&mut d.draft.model).desired_width(220.0).hint_text("model id"));
                             } else {
                                 let cur = if d.draft.model.is_empty() { "Pick a model".to_string() } else { d.draft.model.clone() };
@@ -2347,6 +2385,10 @@ impl App {
                             });
                             ui.label(RichText::new("Higher effort thinks longer and costs more. Medium suits most tasks.").small().color(MUTED));
                         });
+                    } else if Self::is_cli(pv) && !self.ready(pv) {
+                        ui.label(RichText::new(format!("{} isn't installed on this computer, so this agent runs the demo. {}", data::provider(pv).short, data::provider(pv).setup)).small().color(AMBER));
+                    } else if Self::is_cli(pv) {
+                        ui.label(RichText::new("Uses your subscription sign-in, no API key. Replies come in larger chunks and count toward your plan's usage limits.").small().color(MUTED));
                     } else if !self.ready(pv) {
                         ui.label(RichText::new(format!("{} isn't set up yet, so this agent runs the demo. Add it in Settings, then press Load models.", data::provider(pv).name)).small().color(AMBER));
                     } else if self.store.settings.models.get(pv).map(|m| m.is_empty()).unwrap_or(true) {
@@ -2425,7 +2467,9 @@ impl App {
         let mut open = self.settings_open;
         let mut reload = false;
         let mut load: Option<&'static str> = None;
+        let mut recheck = false;
         let notes = self.model_notes.clone();
+        let clis = self.clis.clone();
         egui::Window::new(RichText::new("Settings").font(scene::bold(17.0)).color(INK))
             .open(&mut open)
             .collapsible(false)
@@ -2438,12 +2482,29 @@ impl App {
                 let s = &mut self.store.settings;
                 ui.label(RichText::new("Providers").font(scene::semi(15.0)));
                 ui.label(RichText::new(format!(
-                    "Add a key for each provider you want to use, then press Load models to see what's available. Pick each agent's provider and model when you hire or edit them. Keys are saved in plain text in {}. An empty key falls back to its environment variable.",
+                    "Add a key for each provider you want to use, or use a subscription you already pay for through the providers marked (subscription). Press Load models to see what's available. Pick each agent's provider and model when you hire or edit them. Keys are saved in plain text in {}. An empty key falls back to its environment variable.",
                     data::short_path(&data::data_path())
                 )).small().color(MUTED));
                 ui.add_space(4.0);
                 egui::Grid::new("providers").num_columns(4).spacing(vec2(8.0, 6.0)).show(ui, |ui| {
                     for p in data::PROVIDERS {
+                        if !p.cli.is_empty() {
+                            ui.label(p.name).on_hover_text(p.setup);
+                            match clis.get(p.key).cloned().flatten() {
+                                Some(path) => {
+                                    ui.label(RichText::new(format!("Found {}, no key needed", p.cli)).color(GREEN)).on_hover_text(data::short_path(&path));
+                                }
+                                None => {
+                                    ui.label(RichText::new(format!("{} not installed", p.cli)).color(AMBER)).on_hover_text(p.setup);
+                                }
+                            }
+                            if ui.button("Check again").on_hover_text("Look for the tool again after installing it").clicked() {
+                                recheck = true;
+                            }
+                            ui.label(RichText::new("uses your sign-in").small().color(MUTED)).on_hover_text(p.setup);
+                            ui.end_row();
+                            continue;
+                        }
                         ui.label(p.name);
                         let env_set = !p.env.is_empty() && std::env::var(p.env).map(|v| !v.trim().is_empty()).unwrap_or(false);
                         let hint = if env_set { format!("using {}", p.env) } else { p.key_hint.to_string() };
@@ -2471,6 +2532,15 @@ impl App {
                     }
                 });
                 ui.add_space(4.0);
+                let missing: Vec<&data::Provider> = data::PROVIDERS.iter().filter(|p| !p.cli.is_empty() && clis.get(p.key).map(|c| c.is_none()).unwrap_or(true)).collect();
+                if !missing.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("Use a subscription instead of a key").font(scene::semi(14.0)));
+                    for p in missing {
+                        ui.label(RichText::new(format!("{}: {}", p.name, p.setup)).small().color(MUTED));
+                    }
+                    ui.label(RichText::new("Then press Check again. Grok has no official tool that uses a subscription, so it needs an API key.").small().color(MUTED));
+                }
                 ui.label(RichText::new("Get keys at console.anthropic.com, platform.openai.com, aistudio.google.com and console.x.ai. Ollama runs models on your own computer and needs no key. Web search and effort work with Claude models only. Skills are managed in the Skills tab.").small().color(MUTED));
               });
             });
@@ -2480,6 +2550,9 @@ impl App {
         }
         if let Some(p) = load {
             self.load_models(p, ctx);
+        }
+        if recheck {
+            self.clis = Self::detect_clis();
         }
 
         self.settings_open = open;

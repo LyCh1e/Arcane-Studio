@@ -33,7 +33,8 @@ Windows may show a SmartScreen warning because the file isn't signed. Click **Mo
 ### 2. Connect a provider
 
 Until a provider is set up, the app runs in **demo mode**: agents move around and reply with
-canned text marked "demo", so you can try everything without a key.
+canned text marked "demo", so you can try everything without a key. You can connect a provider
+with an API key, or with a subscription you already have (see below).
 
 Open **Settings** (top right). Under **Providers**:
 
@@ -54,6 +55,34 @@ An empty key falls back to the provider's environment variable: `ANTHROPIC_API_K
 
 Keys are saved in plain text in the app's data file (see [Where your files are](#where-your-files-are)).
 Don't share that file.
+
+#### Use a subscription instead of an API key
+
+If you already pay for Claude, ChatGPT or Gemini, you can use that plan instead of an API key.
+These providers run the provider's official command-line tool on your computer. That tool signs
+in with your account, so the app never sees a password or key.
+
+| Provider in the app | Plan it uses | Install | Sign in once |
+| --- | --- | --- | --- |
+| Claude (subscription) | Claude Pro or Max | Claude Code, from claude.com/product/claude-code | run `claude` in a terminal and sign in |
+| ChatGPT (subscription) | ChatGPT Plus, Pro, Team | `npm install -g @openai/codex` | run `codex` and choose Sign in with ChatGPT |
+| Gemini (Google account) | Google account (free tier or Google AI plan) | `npm install -g @google/gemini-cli` | run `gemini` and choose Sign in with Google |
+
+After installing, press **Check again** next to the provider in Settings. It should say
+"Found ... no key needed". Then pick that provider when you hire or edit an agent.
+For Claude (subscription) you pick a Claude model. For the other two, leave Model empty
+to use the tool's default, or type a model name.
+
+Things to know:
+
+- Each agent's work counts toward your plan's usage limits, and a busy office uses them up faster.
+- Replies arrive in larger chunks than with an API key.
+- Web search and effort settings apply to the Anthropic API only.
+- The tools run in an empty `Workspace` folder in the app's data folder. Codex runs read-only and
+  Claude Code runs with its editing and shell tools turned off, so agents only write text.
+- xAI has no official tool that uses a SuperGrok plan, so Grok needs an API key.
+- Check each provider's terms if you're unsure how your plan may be used.
+- Everyone who uses the app signs in with their own account. Don't share your sign-in.
 
 ### 3. Build your skill library
 
@@ -179,6 +208,11 @@ Open the **Outputs** tab to see them, newest first. Click one to read it in the 
   models to refresh the list.
 - **"Can't reach Ollama".** Start Ollama, check the address in Settings, then press Load
   models.
+- **A subscription provider says "not installed".** Install its tool, open a new terminal to
+  check that `claude`, `codex` or `gemini` runs there, then press Check again in Settings.
+  If you just installed it, restart Agent Studio so it sees the updated PATH.
+- **"didn't reply" from a subscription provider.** Usually you haven't signed in yet. Run the
+  tool once in a terminal and sign in, then try again. The message includes the tool's own error.
 
 ## Where your files are
 
@@ -187,6 +221,7 @@ Open the **Outputs** tab to see them, newest first. Click one to read it in the 
 | Offices, agents, results, chats, settings and keys | `%APPDATA%\AgentStudio\state.json` |
 | Skill library | `%APPDATA%\AgentStudio\Skills` |
 | Outputs | `Documents\Agent Studio\Outputs` |
+| Folder the subscription tools run in | `%APPDATA%\AgentStudio\Workspace` |
 
 Data from earlier versions still loads: agents keep their work, and agents from before offices
 existed move into HQ.

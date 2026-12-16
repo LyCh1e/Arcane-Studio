@@ -129,18 +129,53 @@ pub struct Provider {
     /// Environment variable read when no key is saved.
     pub env: &'static str,
     pub key_hint: &'static str,
+    /// Command-line tool that signs in with a subscription instead of a key; empty for APIs.
+    pub cli: &'static str,
+    /// How to install the tool and sign in, shown in Settings.
+    pub setup: &'static str,
 }
 
 pub const PROVIDERS: &[Provider] = &[
-    Provider { key: "anthropic", name: "Anthropic (Claude)", short: "Claude", base: "", env: "ANTHROPIC_API_KEY", key_hint: "sk-ant-..." },
-    Provider { key: "openai", name: "OpenAI (GPT)", short: "OpenAI", base: "https://api.openai.com/v1", env: "OPENAI_API_KEY", key_hint: "sk-..." },
-    Provider { key: "gemini", name: "Google Gemini", short: "Gemini", base: "https://generativelanguage.googleapis.com/v1beta/openai", env: "GEMINI_API_KEY", key_hint: "AIza..." },
-    Provider { key: "xai", name: "xAI (Grok)", short: "Grok", base: "https://api.x.ai/v1", env: "XAI_API_KEY", key_hint: "xai-..." },
-    Provider { key: "ollama", name: "Ollama (local)", short: "Ollama", base: "http://localhost:11434/v1", env: "", key_hint: "" },
+    Provider { key: "anthropic", name: "Anthropic (Claude)", short: "Claude", base: "", env: "ANTHROPIC_API_KEY", key_hint: "sk-ant-...", cli: "", setup: "" },
+    Provider { key: "claude-code", name: "Claude (subscription)", short: "Claude Code", base: "", env: "", key_hint: "", cli: "claude",
+        setup: "Uses your Claude Pro or Max plan through Claude Code. Install it from claude.com/product/claude-code, then run \"claude\" once in a terminal and sign in." },
+    Provider { key: "openai", name: "OpenAI (GPT)", short: "OpenAI", base: "https://api.openai.com/v1", env: "OPENAI_API_KEY", key_hint: "sk-...", cli: "", setup: "" },
+    Provider { key: "codex", name: "ChatGPT (subscription)", short: "Codex", base: "", env: "", key_hint: "", cli: "codex",
+        setup: "Uses your ChatGPT plan through OpenAI's Codex CLI. Install it with \"npm install -g @openai/codex\", then run \"codex\" once and choose Sign in with ChatGPT." },
+    Provider { key: "gemini", name: "Google Gemini", short: "Gemini", base: "https://generativelanguage.googleapis.com/v1beta/openai", env: "GEMINI_API_KEY", key_hint: "AIza...", cli: "", setup: "" },
+    Provider { key: "gemini-cli", name: "Gemini (Google account)", short: "Gemini CLI", base: "", env: "", key_hint: "", cli: "gemini",
+        setup: "Uses your Google account (free tier or Google AI plan) through Google's Gemini CLI. Install it with \"npm install -g @google/gemini-cli\", then run \"gemini\" once and choose Sign in with Google." },
+    Provider { key: "xai", name: "xAI (Grok)", short: "Grok", base: "https://api.x.ai/v1", env: "XAI_API_KEY", key_hint: "xai-...", cli: "", setup: "" },
+    Provider { key: "ollama", name: "Ollama (local)", short: "Ollama", base: "http://localhost:11434/v1", env: "", key_hint: "", cli: "", setup: "" },
 ];
 
 pub fn provider(key: &str) -> &'static Provider {
     PROVIDERS.iter().find(|p| p.key == key).unwrap_or(&PROVIDERS[0])
+}
+
+/// Finds a command-line tool on PATH, or where its installer usually puts it.
+pub fn find_cli(name: &str) -> Option<PathBuf> {
+    if name.is_empty() {
+        return None;
+    }
+    let exts: &[&str] = if cfg!(windows) { &[".exe", ".cmd", ".bat"] } else { &[""] };
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
+    if let Some(h) = dirs::home_dir() {
+        dirs.push(h.join(".local").join("bin"));
+        dirs.push(h.join(".claude").join("local"));
+        dirs.push(h.join(".npm-global").join("bin"));
+    }
+    if let Some(d) = dirs::config_dir() {
+        dirs.push(d.join("npm")); // %APPDATA%\npm on Windows
+    }
+    dirs.into_iter().flat_map(|d| exts.iter().map(move |e| d.join(format!("{name}{e}")))).find(|p| p.is_file())
+}
+
+/// An empty folder the command-line tools run in, so they never touch your projects.
+pub fn cli_workdir() -> PathBuf {
+    let d = dirs::data_dir().unwrap_or_else(std::env::temp_dir).join("AgentStudio").join("Workspace");
+    let _ = std::fs::create_dir_all(&d);
+    d
 }
 
 pub const EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
