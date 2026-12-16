@@ -1,6 +1,7 @@
 //! Saved state (offices, agents and settings) and the Arcane Index skill catalog.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Serialize, Deserialize, Default)]
@@ -35,12 +36,16 @@ pub struct Agent {
     pub sources: Vec<(String, String)>,
     pub chat: Vec<Msg>,
     pub created: u64,
-    /// Claude model id; empty means the app default.
+    /// Provider key from PROVIDERS; empty means Anthropic.
+    pub provider: String,
+    /// Model id at that provider; empty means the app default.
     pub model: String,
     /// low, medium, high, xhigh or max; empty means the app default.
     pub effort: String,
     /// Managers only: true stops this manager from hiring teammates.
     pub no_hire: bool,
+    /// File names of the latest result in the outputs folder.
+    pub out_files: Vec<String>,
 }
 
 impl Default for Agent {
@@ -68,9 +73,11 @@ impl Default for Agent {
             sources: vec![],
             chat: vec![],
             created: 0,
+            provider: String::new(),
             model: String::new(),
             effort: String::new(),
             no_hire: false,
+            out_files: vec![],
         }
     }
 }
@@ -82,6 +89,12 @@ pub struct Settings {
     pub model: String,
     pub effort: String,
     pub skills_dir: String,
+    /// API keys for the other providers, by provider key.
+    pub keys: BTreeMap<String, String>,
+    /// Models each provider reported, by provider key.
+    pub models: BTreeMap<String, Vec<String>>,
+    /// Ollama's OpenAI-compatible address.
+    pub ollama_url: String,
 }
 
 impl Default for Settings {
@@ -91,6 +104,9 @@ impl Default for Settings {
             model: "claude-opus-5-5".into(),
             effort: "medium".into(),
             skills_dir: String::new(),
+            keys: BTreeMap::new(),
+            models: BTreeMap::new(),
+            ollama_url: String::new(),
         }
     }
 }
@@ -101,6 +117,31 @@ pub const MODELS: &[(&str, &str, &str)] = &[
     ("claude-sonnet-5-5", "Sonnet 5.5", "faster, lower cost"),
     ("claude-haiku-5-5", "Haiku 5.5", "fastest, lowest cost"),
 ];
+
+/// Where an agent's model runs. Everything but Anthropic speaks the OpenAI-style chat API.
+pub struct Provider {
+    pub key: &'static str,
+    pub name: &'static str,
+    /// Short name for an agent's header.
+    pub short: &'static str,
+    /// OpenAI-compatible base URL (unused for Anthropic).
+    pub base: &'static str,
+    /// Environment variable read when no key is saved.
+    pub env: &'static str,
+    pub key_hint: &'static str,
+}
+
+pub const PROVIDERS: &[Provider] = &[
+    Provider { key: "anthropic", name: "Anthropic (Claude)", short: "Claude", base: "", env: "ANTHROPIC_API_KEY", key_hint: "sk-ant-..." },
+    Provider { key: "openai", name: "OpenAI (GPT)", short: "OpenAI", base: "https://api.openai.com/v1", env: "OPENAI_API_KEY", key_hint: "sk-..." },
+    Provider { key: "gemini", name: "Google Gemini", short: "Gemini", base: "https://generativelanguage.googleapis.com/v1beta/openai", env: "GEMINI_API_KEY", key_hint: "AIza..." },
+    Provider { key: "xai", name: "xAI (Grok)", short: "Grok", base: "https://api.x.ai/v1", env: "XAI_API_KEY", key_hint: "xai-..." },
+    Provider { key: "ollama", name: "Ollama (local)", short: "Ollama", base: "http://localhost:11434/v1", env: "", key_hint: "" },
+];
+
+pub fn provider(key: &str) -> &'static Provider {
+    PROVIDERS.iter().find(|p| p.key == key).unwrap_or(&PROVIDERS[0])
+}
 
 pub const EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 
@@ -311,6 +352,208 @@ pub fn short_path(p: &Path) -> String {
     p.to_string_lossy().to_string()
 }
 
+/// Where finished work is saved: Documents\Agent Studio\Outputs.
+pub fn outputs_dir() -> PathBuf {
+    dirs::document_dir()
+        .map(|d| d.join("Agent Studio"))
+        .or_else(|| dirs::data_dir().map(|d| d.join("AgentStudio")))
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("Outputs")
+}
+
+/// A saved output file.
+#[derive(Clone)]
+pub struct OutFile {
+    pub path: PathBuf,
+    pub name: String,
+    pub size: u64,
+    pub modified: u64,
+}
+
+/// "2026-12-16" (UTC) from Unix seconds, without a date crate.
+pub fn stamp(secs: u64) -> String {
+    let days = (secs / 86400) as i64;
+    // civil-from-days, Howard Hinnant's algorithm
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// Keeps a file name safe on Windows: no reserved characters, no trailing dots or spaces.
+pub fn safe_name(s: &str, max: usize) -> String {
+    let t: String = s
+        .chars()
+        .map(|c| if matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() { ' ' } else { c })
+        .collect();
+    let t = t.split_whitespace().collect::<Vec<_>>().join(" ");
+    let t: String = t.chars().take(max).collect();
+    t.trim_end_matches(['.', ' ']).to_string()
+}
+
+fn ext_for(lang: &str) -> &'static str {
+    match lang.trim().to_lowercase().as_str() {
+        "html" | "htm" => "html",
+        "css" => "css",
+        "js" | "javascript" | "jsx" => "js",
+        "ts" | "typescript" | "tsx" => "ts",
+        "py" | "python" => "py",
+        "rs" | "rust" => "rs",
+        "json" => "json",
+        "sh" | "bash" | "shell" | "zsh" => "sh",
+        "ps1" | "powershell" => "ps1",
+        "sql" => "sql",
+        "csv" => "csv",
+        "md" | "markdown" => "md",
+        "xml" => "xml",
+        "yaml" | "yml" => "yml",
+        "java" => "java",
+        "c" => "c",
+        "cpp" | "c++" => "cpp",
+        "cs" | "csharp" => "cs",
+        "go" => "go",
+        "svg" => "svg",
+        _ => "txt",
+    }
+}
+
+/// Code blocks fenced with ``` in a reply, as (extension, code).
+pub fn code_blocks(text: &str) -> Vec<(&'static str, String)> {
+    let mut out = vec![];
+    let mut cur: Option<(&'static str, Vec<&str>)> = None;
+    for line in text.lines() {
+        let t = line.trim_start();
+        if let Some(rest) = t.strip_prefix("```") {
+            match cur.take() {
+                Some((ext, body)) => {
+                    let code = body.join("\n");
+                    if code.trim().len() >= 40 {
+                        out.push((ext, code));
+                    }
+                }
+                None => cur = Some((ext_for(rest), vec![])),
+            }
+        } else if let Some((_, body)) = cur.as_mut() {
+            body.push(line);
+        }
+    }
+    out
+}
+
+/// Saves a finished task: the whole reply as Markdown, plus each code block as its own file.
+pub fn save_output(agent: &str, role: &str, office: &str, task: &str, text: &str, demo: bool) -> std::io::Result<Vec<PathBuf>> {
+    let dir = outputs_dir();
+    std::fs::create_dir_all(&dir)?;
+    let topic = safe_name(task.lines().next().unwrap_or(""), 40);
+    let mut base = format!("{} {}", stamp(now_secs()), safe_name(agent, 24));
+    if !topic.is_empty() {
+        base.push_str(&format!(" - {topic}"));
+    }
+    if demo {
+        base.push_str(" (demo)");
+    }
+    let unique = |name: String| -> PathBuf {
+        let p = dir.join(&name);
+        if !p.exists() {
+            return p;
+        }
+        let (stem, ext) = name.rsplit_once('.').map(|(a, b)| (a.to_string(), format!(".{b}"))).unwrap_or((name.clone(), String::new()));
+        (2..).map(|i| dir.join(format!("{stem} ({i}){ext}"))).find(|p| !p.exists()).unwrap()
+    };
+    let mut saved = vec![];
+    let head = if task.trim().is_empty() { String::new() } else { format!("# {}\n\n", task.trim()) };
+    let md = format!("{head}By {agent}, {role}, in {office}\n\n{text}\n");
+    let p = unique(format!("{base}.md"));
+    std::fs::write(&p, md)?;
+    saved.push(p);
+    for (i, (ext, code)) in code_blocks(text).into_iter().enumerate() {
+        let p = unique(format!("{base} - {}.{ext}", i + 1));
+        std::fs::write(&p, code + "\n")?;
+        saved.push(p);
+    }
+    Ok(saved)
+}
+
+/// Saved outputs, newest first.
+pub fn list_outputs() -> Vec<OutFile> {
+    let mut v: Vec<OutFile> = std::fs::read_dir(outputs_dir())
+        .map(|rd| {
+            rd.flatten()
+                .filter_map(|e| {
+                    let md = e.metadata().ok()?;
+                    md.is_file().then(|| OutFile {
+                        path: e.path(),
+                        name: e.file_name().to_string_lossy().to_string(),
+                        size: md.len(),
+                        modified: md.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort_by(|a, b| b.modified.cmp(&a.modified).then(a.name.cmp(&b.name)));
+    v
+}
+
+/// Opens a file with its default app, or a folder in the file manager.
+pub fn open_path(p: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    let mut c = {
+        let mut c = std::process::Command::new("explorer");
+        c.arg(p);
+        c
+    };
+    #[cfg(target_os = "macos")]
+    let mut c = {
+        let mut c = std::process::Command::new("open");
+        c.arg(p);
+        c
+    };
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    let mut c = {
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(p);
+        c
+    };
+    c.spawn().map(|_| ())
+}
+
+/// Shows a file selected in its folder (Windows, macOS) or opens the folder (elsewhere).
+pub fn show_in_folder(p: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        return std::process::Command::new("explorer").raw_arg(format!("/select,\"{}\"", p.display())).spawn().map(|_| ());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        return std::process::Command::new("open").arg("-R").arg(p).spawn().map(|_| ());
+    }
+    #[allow(unreachable_code)]
+    open_path(p.parent().unwrap_or(p))
+}
+
+/// Copies an output into the Downloads folder. Returns where it went.
+pub fn download(p: &Path) -> std::io::Result<PathBuf> {
+    let dir = dirs::download_dir().or_else(dirs::desktop_dir).or_else(dirs::home_dir).unwrap_or_else(|| PathBuf::from("."));
+    let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "output.txt".into());
+    let mut dest = dir.join(&name);
+    let mut i = 2;
+    while dest.exists() {
+        let (stem, ext) = name.rsplit_once('.').map(|(a, b)| (a.to_string(), format!(".{b}"))).unwrap_or((name.clone(), String::new()));
+        dest = dir.join(format!("{stem} ({i}){ext}"));
+        i += 1;
+    }
+    std::fs::copy(p, &dest)?;
+    Ok(dest)
+}
+
 /// Turns a `~` or `%APPDATA%` prefix back into the real folder.
 pub fn expand_path(s: &str) -> PathBuf {
     let s = s.trim();
@@ -362,8 +605,117 @@ pub struct Skill {
     pub body: Option<String>,
 }
 
-pub fn builtin_skills() -> Vec<Skill> {
-    serde_json::from_str(include_str!("../assets/skills.json")).unwrap_or_default()
+/// The user's skill library: one folder per skill, each holding a SKILL.md.
+pub fn skills_dir() -> PathBuf {
+    dirs::data_dir().unwrap_or_else(|| PathBuf::from(".")).join("AgentStudio").join("Skills")
+}
+
+/// Every skill in the library, sorted by name.
+pub fn library() -> Vec<Skill> {
+    let mut v: Vec<Skill> = std::fs::read_dir(skills_dir())
+        .map(|rd| {
+            rd.flatten()
+                .filter_map(|e| {
+                    let text = std::fs::read_to_string(e.path().join("SKILL.md")).ok()?;
+                    let id = e.file_name().to_string_lossy().to_string();
+                    let (name, desc, _) = parse_skill_md(&text);
+                    let cat = fm_value(&text, "category").filter(|c| !c.is_empty()).unwrap_or_else(|| "Skills".into());
+                    Some(Skill { name: name.filter(|n| !n.is_empty()).unwrap_or_else(|| id.clone()), id, cat, desc: desc.unwrap_or_default(), body: Some(text) })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    v
+}
+
+/// A folder-safe id: lowercase letters, digits and dashes.
+pub fn slug(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.trim().chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+        } else if !out.ends_with('-') && !out.is_empty() {
+            out.push('-');
+        }
+    }
+    out.trim_end_matches('-').chars().take(60).collect()
+}
+
+/// Every SKILL.md under a folder, at most 4 levels down.
+fn find_skill_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            if depth < 4 && !e.file_name().to_string_lossy().starts_with('.') {
+                find_skill_files(&p, depth + 1, out);
+            }
+        } else if e.file_name().to_string_lossy().eq_ignore_ascii_case("SKILL.md") {
+            out.push(p);
+        }
+    }
+}
+
+/// Copies skills into the library. Takes SKILL.md files, other .md files (one skill each),
+/// or folders (every SKILL.md inside). Returns the names added and any problems.
+pub fn import_skills(paths: &[PathBuf]) -> (Vec<String>, Vec<String>) {
+    let mut files: Vec<PathBuf> = vec![];
+    let mut problems = vec![];
+    for p in paths {
+        let shown = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        if p.is_dir() {
+            let before = files.len();
+            find_skill_files(p, 0, &mut files);
+            if files.len() == before {
+                problems.push(format!("No SKILL.md found in {shown}"));
+            }
+        } else if p.extension().map(|e| e.eq_ignore_ascii_case("md")).unwrap_or(false) {
+            files.push(p.clone());
+        } else {
+            problems.push(format!("{shown} isn't a skill: drop a SKILL.md, a .md file or a folder"));
+        }
+    }
+    let mut added = vec![];
+    for f in files {
+        let text = match std::fs::read_to_string(&f) {
+            Ok(t) => t,
+            Err(e) => {
+                problems.push(format!("Couldn't read {}: {e}", f.display()));
+                continue;
+            }
+        };
+        let (name, _, _) = parse_skill_md(&text);
+        let is_skill_md = f.file_name().map(|n| n.to_string_lossy().eq_ignore_ascii_case("SKILL.md")).unwrap_or(false);
+        let fallback = if is_skill_md { f.parent().and_then(|d| d.file_name()) } else { f.file_stem() }.map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let id = slug(name.as_deref().filter(|n| !n.trim().is_empty()).unwrap_or(&fallback));
+        if id.is_empty() {
+            problems.push(format!("Couldn't name the skill in {}", f.display()));
+            continue;
+        }
+        let dir = skills_dir().join(&id);
+        if let Err(e) = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(dir.join("SKILL.md"), &text)) {
+            problems.push(format!("Couldn't save {id}: {e}"));
+            continue;
+        }
+        added.push(name.unwrap_or(id));
+    }
+    (added, problems)
+}
+
+/// Deletes a skill from the library.
+pub fn remove_skill(id: &str) -> std::io::Result<()> {
+    if id.is_empty() || id.contains(['/', '\\', '.']) {
+        return Ok(());
+    }
+    std::fs::remove_dir_all(skills_dir().join(id))
+}
+
+/// One `key: value` line from a file's frontmatter.
+fn fm_value(text: &str, key: &str) -> Option<String> {
+    let t = text.replace("\r\n", "\n");
+    let fm = t.strip_prefix("---")?.split("\n---").next()?.to_string();
+    fm.lines().find_map(|l| l.strip_prefix(&format!("{key}:")).map(strip_quotes))
 }
 
 fn strip_quotes(s: &str) -> String {
@@ -406,61 +758,21 @@ fn parse_skill_md(text: &str) -> (Option<String>, Option<String>, String) {
     (name, desc, body)
 }
 
-/// Loads every `<dir>/<skill>/SKILL.md`. Known skills gain their full text; new ones are added.
-pub fn load_dir(dir: &str, skills: &mut Vec<Skill>) -> Result<usize, String> {
-    let path = expand_path(dir);
-    let shown = short_path(&path);
-    let rd = std::fs::read_dir(&path).map_err(|e| format!("Can't open {shown}: {e}"))?;
-    let mut n = 0;
-    for e in rd.flatten() {
-        let f = e.path().join("SKILL.md");
-        let Ok(text) = std::fs::read_to_string(&f) else { continue };
-        let id = e.file_name().to_string_lossy().to_string();
-        let (name, desc, _) = parse_skill_md(&text);
-        n += 1;
-        if let Some(s) = skills.iter_mut().find(|s| s.id == id) {
-            if let Some(d) = desc.filter(|d| !d.is_empty()) {
-                s.desc = d;
-            }
-            s.body = Some(text);
-        } else {
-            skills.push(Skill {
-                name: name.unwrap_or_else(|| id.clone()),
-                id,
-                cat: "Local".into(),
-                desc: desc.unwrap_or_default(),
-                body: Some(text),
-            });
-        }
-    }
-    if n == 0 {
-        return Err(format!("No SKILL.md files found under {shown}"));
-    }
-    Ok(n)
-}
-
-/// Common places a clone of Arcane-Index might live.
-pub fn guess_dir() -> Option<String> {
-    let mut c: Vec<PathBuf> = vec![];
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(d) = exe.parent() {
-            c.push(d.join("Arcane-Index").join("skills"));
-            c.push(d.join("..").join("Arcane-Index").join("skills"));
-        }
-    }
-    for base in [dirs::home_dir(), dirs::document_dir(), dirs::desktop_dir()].into_iter().flatten() {
-        c.push(base.join("Arcane-Index").join("skills"));
-        c.push(base.join("GitHub").join("Arcane-Index").join("skills"));
-        c.push(base.join("Obsidian").join("Arcane-Index").join("skills"));
-    }
-    c.into_iter()
-        .find(|p| p.is_dir())
-        .map(|p| short_path(&p))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn output_helpers() {
+        assert_eq!(stamp(0), "1970-01-01");
+        assert_eq!(stamp(1_797_420_205), "2026-12-16");
+        assert_eq!(stamp(951_782_400), "2000-02-29");
+        assert_eq!(safe_name("a/b: c?.", 40), "a b c");
+        let t = "Here:\n```html\n<!doctype html><html><body>Hello there, world!</body></html>\n```\nand ```py\nx\n```";
+        let b = code_blocks(t);
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0].0, "html");
+    }
+
     #[test]
     fn parses_hires() {
         let t = "Plan here.\nHIRE Sam: UI designer.\n- hire Ivy: Copywriter\nASSIGN Sam: Mock up the page.";
@@ -502,7 +814,32 @@ mod tests {
     }
 
     #[test]
-    fn builtin_catalog_loads() {
-        assert!(builtin_skills().len() >= 50);
+    fn imports_skills() {
+        let tmp = std::env::temp_dir().join(format!("as-test-{}", now_secs()));
+        let src = tmp.join("src");
+        std::fs::create_dir_all(src.join("pack").join("critique")).unwrap();
+        std::fs::write(src.join("pack").join("critique").join("SKILL.md"), "---\nname: critique\ndescription: Finds flaws.\ncategory: Thinking\n---\nBody").unwrap();
+        std::fs::write(src.join("tone.md"), "Write warmly.").unwrap();
+        std::fs::write(src.join("photo.png"), "x").unwrap();
+        std::env::set_var("XDG_DATA_HOME", tmp.join("data"));
+        let (added, problems) = import_skills(&[src.join("pack"), src.join("tone.md"), src.join("photo.png")]);
+        assert_eq!(added, vec!["critique".to_string(), "tone".to_string()]);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        if cfg!(target_os = "linux") {
+            let lib = library();
+            assert_eq!(lib.len(), 2);
+            assert_eq!(lib[0].cat, "Thinking");
+            assert_eq!(lib[0].desc, "Finds flaws.");
+            remove_skill("tone").unwrap();
+            assert_eq!(library().len(), 1);
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn slugs_and_frontmatter() {
+        assert_eq!(slug("UI Designer: Pro!"), "ui-designer-pro");
+        assert_eq!(fm_value("---\nname: x\ncategory: Writing\n---\nbody", "category").as_deref(), Some("Writing"));
+        assert_eq!(fm_value("no frontmatter", "category"), None);
     }
 }

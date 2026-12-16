@@ -1,4 +1,5 @@
-//! Claude Messages API over raw HTTPS with SSE streaming (Rust has no official Anthropic SDK).
+//! Model calls over raw HTTPS with SSE streaming: the Claude Messages API (Rust has no official
+//! Anthropic SDK), plus the OpenAI-style chat API that OpenAI, Gemini, xAI and Ollama all accept.
 
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader};
@@ -16,10 +17,15 @@ pub struct Outcome {
 pub enum Ev {
     Text { run: u64, text: String },
     Done { run: u64, result: Result<Outcome, String> },
+    Models { provider: String, result: Result<Vec<String>, String> },
 }
 
 pub struct Req {
     pub run: u64,
+    /// Provider key; "anthropic" uses the Messages API, the rest the OpenAI-style API.
+    pub provider: String,
+    /// OpenAI-style base URL, for providers other than Anthropic.
+    pub base: String,
     pub key: String,
     pub model: String,
     pub effort: String,
@@ -36,7 +42,8 @@ pub fn spawn(req: Req, tx: Sender<Ev>, ctx: eframe::egui::Context) {
     std::thread::spawn(move || {
         let result = match req.demo.clone() {
             Some(t) => demo(&req, &t, &tx, &ctx),
-            None => call(&req, &tx, &ctx),
+            None if req.provider == "anthropic" => call(&req, &tx, &ctx),
+            None => call_compat(&req, &tx, &ctx),
         };
         let _ = tx.send(Ev::Done { run: req.run, result });
         ctx.request_repaint();
@@ -181,4 +188,115 @@ fn call(req: &Req, tx: &Sender<Ev>, ctx: &eframe::egui::Context) -> Result<Outco
     }
     let _ = tx.send(Ev::Text { run: req.run, text: text.clone() });
     Ok(Outcome { text, sources, demo: false })
+}
+
+fn agent() -> ureq::Agent {
+    ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(20)).timeout_read(Duration::from_secs(600)).build()
+}
+
+fn status_error(name: &str, code: u16, r: ureq::Response) -> String {
+    let t = r.into_string().unwrap_or_default();
+    let v = serde_json::from_str::<Value>(&t).ok();
+    // OpenAI-style APIs nest the message; Gemini sometimes sends a list
+    let msg = v
+        .as_ref()
+        .and_then(|v| v["error"]["message"].as_str().or(v[0]["error"]["message"].as_str()).or(v["error"].as_str()).map(String::from))
+        .unwrap_or(t);
+    match code {
+        401 | 403 => format!("{name} rejected the API key. Check it in Settings. ({msg})"),
+        404 => format!("{name} doesn't know this model. Pick another in the agent's settings. ({msg})"),
+        429 => format!("{name} rate limit: {msg}"),
+        _ => format!("{name} error {code}: {msg}"),
+    }
+}
+
+/// OpenAI-style streaming chat completion (OpenAI, Gemini, xAI, Ollama).
+fn call_compat(req: &Req, tx: &Sender<Ev>, ctx: &eframe::egui::Context) -> Result<Outcome, String> {
+    let name = crate::data::provider(&req.provider).short;
+    let mut messages = vec![json!({"role": "system", "content": req.system})];
+    messages.extend(req.messages.iter().map(|(u, t)| json!({"role": if *u {"user"} else {"assistant"}, "content": t})));
+    let body = json!({"model": req.model, "stream": true, "messages": messages});
+    let mut rq = agent().post(&format!("{}/chat/completions", req.base.trim_end_matches('/'))).set("content-type", "application/json");
+    if !req.key.is_empty() {
+        rq = rq.set("authorization", &format!("Bearer {}", req.key));
+    }
+    let resp = match rq.send_json(body) {
+        Ok(r) => r,
+        Err(ureq::Error::Status(code, r)) => return Err(status_error(name, code, r)),
+        Err(e) if req.provider == "ollama" => return Err(format!("Can't reach Ollama at {}. Is it running? ({e})", req.base)),
+        Err(e) => return Err(format!("Network error: {e}")),
+    };
+    let mut text = String::new();
+    let mut finish: Option<String> = None;
+    let mut last = Instant::now();
+    for line in BufReader::new(resp.into_reader()).lines() {
+        if req.cancel.load(Ordering::Relaxed) {
+            return Err("Stopped.".into());
+        }
+        let line = line.map_err(|e| format!("Connection lost: {e}"))?;
+        let Some(data) = line.strip_prefix("data:") else { continue };
+        let data = data.trim();
+        if data == "[DONE]" {
+            break;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(data) else { continue };
+        if let Some(m) = v["error"]["message"].as_str() {
+            return Err(format!("{name} error: {m}"));
+        }
+        let c = &v["choices"][0];
+        if let Some(t) = c["delta"]["content"].as_str() {
+            text.push_str(t);
+            if last.elapsed() > Duration::from_millis(60) {
+                last = Instant::now();
+                let _ = tx.send(Ev::Text { run: req.run, text: text.clone() });
+                ctx.request_repaint();
+            }
+        }
+        if let Some(f) = c["finish_reason"].as_str() {
+            finish = Some(f.to_string());
+        }
+    }
+    match finish.as_deref() {
+        Some("length") => text.push_str("\n\n(The reply hit the length limit.)"),
+        Some("content_filter") if text.trim().is_empty() => return Err(format!("{name} declined this request.")),
+        _ => {}
+    }
+    if text.trim().is_empty() {
+        return Err(format!("{name} sent an empty reply."));
+    }
+    let _ = tx.send(Ev::Text { run: req.run, text: text.clone() });
+    Ok(Outcome { text, sources: vec![], demo: false })
+}
+
+/// Asks an OpenAI-style provider which models it offers, in the background.
+pub fn list_models(provider: String, base: String, key: String, tx: Sender<Ev>, ctx: eframe::egui::Context) {
+    std::thread::spawn(move || {
+        let name = crate::data::provider(&provider).short;
+        let mut rq = ureq::AgentBuilder::new().timeout(Duration::from_secs(20)).build().get(&format!("{}/models", base.trim_end_matches('/')));
+        if !key.is_empty() {
+            rq = rq.set("authorization", &format!("Bearer {key}"));
+        }
+        let result = match rq.call() {
+            Ok(r) => r
+                .into_json::<Value>()
+                .map_err(|e| format!("Unexpected reply from {name}: {e}"))
+                .map(|v| {
+                    // drop models that can't chat: embeddings, speech, images, moderation
+                    let skip = ["embed", "tts", "whisper", "dall-e", "moderation", "audio", "realtime", "transcribe", "image", "aqa", "imagen", "veo"];
+                    let mut ids: Vec<String> = v["data"]
+                        .as_array()
+                        .map(|a| a.iter().filter_map(|m| m["id"].as_str()).map(|id| id.trim_start_matches("models/").to_string()).collect())
+                        .unwrap_or_default();
+                    ids.retain(|id| !skip.iter().any(|s| id.to_lowercase().contains(s)));
+                    ids.sort();
+                    ids.dedup();
+                    ids
+                }),
+            Err(ureq::Error::Status(code, r)) => Err(status_error(name, code, r)),
+            Err(e) if provider == "ollama" => Err(format!("Can't reach Ollama at {base}. Is it running? ({e})")),
+            Err(e) => Err(format!("Network error: {e}")),
+        };
+        let _ = tx.send(Ev::Models { provider, result });
+        ctx.request_repaint();
+    });
 }

@@ -1,5 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-//! Agent Studio: create AI agents, load Arcane Index skills into them, and watch them work.
+//! Agent Studio: create AI agents, give them skills from your own library, and watch them work.
 
 mod api;
 mod data;
@@ -148,11 +148,29 @@ enum Tab {
     Chat,
 }
 
+#[derive(PartialEq, Clone, Copy)]
+enum Side {
+    Team,
+    Skills,
+    Outputs,
+}
+
+/// An output open in the viewer window.
+struct Viewer {
+    path: std::path::PathBuf,
+    name: String,
+    text: String,
+    code: bool,
+    note: String,
+}
+
 struct Dialog {
     editing: Option<String>,
     draft: Agent,
     search: String,
     cat: Option<String>,
+    /// "+ Add skills" was pressed.
+    pick: bool,
 }
 
 /// Drag-and-drop payload: a skill id.
@@ -180,6 +198,15 @@ struct App {
     rng: u64,
     next_fidget: f64,
     logo: Option<egui::TextureHandle>,
+    /// Result of the last "Load models" per provider.
+    model_notes: HashMap<String, String>,
+    side_tab: Side,
+    /// A short message in the top bar, until the given time.
+    toast: Option<(String, f64)>,
+    outputs: Vec<data::OutFile>,
+    outputs_at: f64,
+    out_note: String,
+    viewer: Option<Viewer>,
 }
 
 fn new_id(salt: u64) -> String {
@@ -225,8 +252,15 @@ impl App {
         let mut app = App {
             store,
             office: first,
-            skills: data::builtin_skills(),
+            skills: vec![],
             skills_note: String::new(),
+            model_notes: HashMap::new(),
+            side_tab: Side::Team,
+            toast: None,
+            outputs: vec![],
+            outputs_at: -100.0,
+            out_note: String::new(),
+            viewer: None,
             rt: HashMap::new(),
             sel: None,
             tab: Tab::Task,
@@ -255,16 +289,6 @@ impl App {
                 a.effort = de.clone();
             }
         }
-        // Older versions saved the full path, which shows the account name on screen.
-        let d = app.store.settings.skills_dir.trim().to_string();
-        if !d.is_empty() {
-            app.store.settings.skills_dir = data::short_path(&data::expand_path(&d));
-        }
-        if app.store.settings.skills_dir.is_empty() {
-            if let Some(d) = data::guess_dir() {
-                app.store.settings.skills_dir = d;
-            }
-        }
         app.reload_skills();
         app
     }
@@ -277,25 +301,88 @@ impl App {
     }
 
     fn reload_skills(&mut self) {
-        self.skills = data::builtin_skills();
-        let dir = self.store.settings.skills_dir.trim().to_string();
-        self.skills_note = if dir.is_empty() {
-            "Built-in catalog: skill descriptions only. Point Settings at your Arcane-Index skills folder to give agents the full skill text.".into()
-        } else {
-            match data::load_dir(&dir, &mut self.skills) {
-                Ok(n) => format!("Loaded the full text of {n} skills from {}", data::short_path(&data::expand_path(&dir))),
-                Err(e) => format!("{e}. Using the built-in catalog (descriptions only)."),
-            }
-        };
+        self.skills = data::library();
+        if self.skills_note.is_empty() || !self.skills_note.starts_with("Added") {
+            self.skills_note = if self.skills.is_empty() {
+                "Your skill library is empty. Add skills in the Skills tab, or drop SKILL.md files or skill folders onto the window.".into()
+            } else {
+                format!("{} skill{} in your library.", self.skills.len(), if self.skills.len() == 1 { "" } else { "s" })
+            };
+        }
     }
 
-    fn key(&self) -> String {
-        let k = self.store.settings.api_key.trim().to_string();
-        if k.is_empty() {
-            std::env::var("ANTHROPIC_API_KEY").unwrap_or_default()
+    /// Copies skills into the library and says what happened.
+    fn import(&mut self, paths: Vec<std::path::PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        let (added, problems) = data::import_skills(&paths);
+        let mut note = match added.len() {
+            0 => String::new(),
+            1 => format!("Added {} to your library.", added[0]),
+            n => format!("Added {n} skills to your library."),
+        };
+        if !problems.is_empty() {
+            if !note.is_empty() {
+                note.push(' ');
+            }
+            note.push_str(&problems.join(". "));
+        }
+        self.skills_note = note.clone();
+        self.toast = Some((note, f64::NAN));
+        self.reload_skills();
+    }
+
+    /// Asks for skill files (or a folder of skills) with the system file picker.
+    fn pick_skills(&mut self, folder: bool) {
+        let d = rfd::FileDialog::new().set_title("Add skills to your library");
+        let picked = if folder {
+            d.pick_folder().map(|f| vec![f]).unwrap_or_default()
+        } else {
+            d.add_filter("Skill (Markdown)", &["md"]).pick_files().unwrap_or_default()
+        };
+        self.import(picked);
+    }
+
+    /// The saved key for a provider, or its environment variable.
+    fn key_for(&self, provider: &str) -> String {
+        let p = data::provider(provider);
+        let saved = if p.key == "anthropic" { self.store.settings.api_key.clone() } else { self.store.settings.keys.get(p.key).cloned().unwrap_or_default() };
+        let k = saved.trim().to_string();
+        if k.is_empty() && !p.env.is_empty() {
+            std::env::var(p.env).unwrap_or_default().trim().to_string()
         } else {
             k
         }
+    }
+
+    fn base_for(&self, provider: &str) -> String {
+        let p = data::provider(provider);
+        if p.key == "ollama" && !self.store.settings.ollama_url.trim().is_empty() {
+            self.store.settings.ollama_url.trim().to_string()
+        } else {
+            p.base.to_string()
+        }
+    }
+
+    /// Whether agents on this provider make real calls (otherwise they run the demo).
+    /// Ollama needs no key, so it counts once its models have been loaded.
+    fn ready(&self, provider: &str) -> bool {
+        let p = data::provider(provider);
+        if p.key == "ollama" {
+            self.store.settings.models.get("ollama").map(|m| !m.is_empty()).unwrap_or(false)
+        } else {
+            !self.key_for(p.key).is_empty()
+        }
+    }
+
+    fn provider_of(a: &Agent) -> &'static str {
+        data::provider(if a.provider.is_empty() { "anthropic" } else { &a.provider }).key
+    }
+
+    fn load_models(&mut self, provider: &str, ctx: &egui::Context) {
+        self.model_notes.insert(provider.to_string(), "Loading...".into());
+        api::list_models(provider.to_string(), self.base_for(provider), self.key_for(provider), self.tx.clone(), ctx.clone());
     }
 
     fn skill(&self, id: &str) -> Option<&Skill> {
@@ -422,6 +509,7 @@ impl App {
         }
         a.office = mgr.office.clone();
         a.slot = slot;
+        a.provider = mgr.provider.clone();
         a.model = mgr.model.clone();
         a.effort = mgr.effort.clone();
         let (id, nm) = (a.id.clone(), a.name.clone());
@@ -520,7 +608,7 @@ impl App {
             }
         }
         if !a.skills.is_empty() {
-            s.push_str("\nYou have these skills loaded from the Arcane Index. Apply each one where it fits the work. You cannot read files, run commands or open the user's vault, so apply each skill's method to the material in this conversation, and say briefly when a step needs access you lack.\n");
+            s.push_str("\nYou have these skills loaded from the team's skill library. Apply each one where it fits the work. You cannot read files, run commands or open the user's vault, so apply each skill's method to the material in this conversation, and say briefly when a step needs access you lack.\n");
             for id in &a.skills {
                 if let Some(sk) = self.skill(id) {
                     match &sk.body {
@@ -663,22 +751,28 @@ impl App {
         } else {
             vec![(true, Self::task_msg(&s.task, &s.from))]
         };
-        let key = self.key();
-        let demo = key.is_empty().then(|| {
+        let provider = Self::provider_of(&a);
+        let anthropic = provider == "anthropic";
+        let model = if a.model.trim().is_empty() && anthropic { self.store.settings.model.trim().to_string() } else { a.model.trim().to_string() };
+        let ready = self.ready(provider) && !model.is_empty();
+        let pname = data::provider(provider).name;
+        let demo = (!ready).then(|| {
             if s.chat {
-                format!("(Demo reply) Hi, I'm {}. Add your Anthropic API key in Settings and I'll answer for real.", a.name)
+                format!("(Demo reply) Hi, I'm {}. Set up {pname} in Settings and pick my model, and I'll answer for real.", a.name)
             } else {
                 self.demo_text(&a, &s.task)
             }
         });
         let req = Req {
             run,
-            key,
-            model: if a.model.trim().is_empty() { self.store.settings.model.trim().to_string() } else { a.model.trim().to_string() },
+            provider: provider.to_string(),
+            base: self.base_for(provider),
+            key: self.key_for(provider),
+            model,
             effort: if a.effort.trim().is_empty() { self.store.settings.effort.clone() } else { a.effort.clone() },
             system: self.system_for(&a, s.chat),
             messages,
-            web: a.web && !s.chat,
+            web: a.web && !s.chat && anthropic,
             cancel: cancel.clone(),
             demo,
         };
@@ -735,6 +829,19 @@ impl App {
                     if let Some(rt) = self.rt.values_mut().find(|r| r.run == run && r.busy) {
                         rt.result = Some(result);
                     }
+                }
+                Ev::Models { provider, result } => {
+                    let note = match result {
+                        Ok(m) if m.is_empty() => "No chat models found.".to_string(),
+                        Ok(m) => {
+                            let n = m.len();
+                            self.store.settings.models.insert(provider.clone(), m);
+                            self.dirty = true;
+                            format!("{n} model{} available", if n == 1 { "" } else { "s" })
+                        }
+                        Err(e) => e,
+                    };
+                    self.model_notes.insert(provider, note);
                 }
             }
         }
@@ -883,6 +990,19 @@ impl App {
         a.sources = o.sources;
         a.demo = o.demo;
         let a = a.clone();
+        let office_name = self.office_name(&a.office);
+        let topic = if a.task.trim().is_empty() { self.office_ref(&a.office).map(|o| o.project.clone()).unwrap_or_default() } else { a.task.clone() };
+        let files = match data::save_output(&a.name, &a.role, &office_name, &topic, &a.out, a.demo) {
+            Ok(v) => v.iter().filter_map(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()).collect(),
+            Err(e) => {
+                self.out_note = format!("Couldn't save {}'s result: {e}", a.name);
+                vec![]
+            }
+        };
+        if let Some(x) = self.agent_mut(id) {
+            x.out_files = files;
+        }
+        self.outputs_at = -100.0;
         self.dirty = true;
         if depth >= 5 || text.trim().is_empty() {
             return;
@@ -1102,7 +1222,7 @@ impl App {
                 a
             }
         };
-        self.dialog = Some(Dialog { editing, draft, search: String::new(), cat: None });
+        self.dialog = Some(Dialog { editing, draft, search: String::new(), cat: None, pick: false });
     }
 
     // ---------- status ----------
@@ -1185,7 +1305,7 @@ impl App {
                 if ui.add_enabled(n < 8, primary_btn("+ Hire agent")).clicked() {
                     self.open_dialog(None, "researcher", None);
                 }
-                if self.key().is_empty() {
+                if !data::PROVIDERS.iter().any(|p| self.ready(p.key)) {
                     chip(ui, "Demo mode: add an API key in Settings", AMBER);
                 }
                 if let Some((a, t)) = &self.deleted {
@@ -1217,6 +1337,27 @@ impl App {
     // ---------- side panel ----------
 
     fn side(&mut self, ui: &mut egui::Ui, now: f64) {
+        ui.horizontal(|ui| {
+            for (t, label) in [(Side::Team, "Team"), (Side::Skills, "Skills"), (Side::Outputs, "Outputs")] {
+                let on = self.side_tab == t;
+                let b = egui::Button::new(RichText::new(label).font(scene::semi(14.0)).color(if on { Color32::WHITE } else { PRIMARY }))
+                    .fill(if on { PRIMARY } else { scene::light(PRIMARY, 0.9) })
+                    .corner_radius(8)
+                    .min_size(vec2(90.0, 30.0));
+                if ui.add(b).clicked() {
+                    self.side_tab = t;
+                }
+            }
+        });
+        ui.add_space(8.0);
+        if self.side_tab == Side::Outputs {
+            self.outputs_ui(ui, now);
+            return;
+        }
+        if self.side_tab == Side::Skills {
+            self.skills_ui(ui);
+            return;
+        }
         let office = self.office.clone();
         let Some(id) = self.sel.clone().filter(|id| self.agent(id).map(|a| a.office == office).unwrap_or(false)) else {
             self.sel = None;
@@ -1224,6 +1365,226 @@ impl App {
             return;
         };
         self.detail(ui, &id, now);
+    }
+
+    /// Opens a saved output in the viewer window.
+    fn view(&mut self, path: &std::path::Path) {
+        let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let text = match std::fs::metadata(path) {
+            Ok(m) if m.len() > 2_000_000 => "This file is too large to show here. Use Open to see it in another app.".to_string(),
+            Ok(_) => match std::fs::read(path) {
+                Ok(b) => String::from_utf8_lossy(&b).to_string(),
+                Err(e) => format!("Couldn't read the file: {e}"),
+            },
+            Err(_) => "This file isn't in the outputs folder any more.".to_string(),
+        };
+        let ext = name.rsplit('.').next().unwrap_or("").to_lowercase();
+        let code = !matches!(ext.as_str(), "md" | "txt");
+        self.viewer = Some(Viewer { path: path.to_path_buf(), name, text, code, note: String::new() });
+    }
+
+    /// The Skills tab: the user's skill library.
+    fn skills_ui(&mut self, ui: &mut egui::Ui) {
+        let mut pick: Option<bool> = None;
+        let mut remove: Option<String> = None;
+        let mut view: Option<String> = None;
+        let mut reload = false;
+        heading(ui, "Skill library");
+        ui.label(RichText::new("A skill is a Markdown file, usually SKILL.md, with instructions an agent follows. Add them here or drop files and folders anywhere on the window, then drag them into an agent's loadout when you hire or edit them.").small().color(MUTED));
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            if ui.add(primary_btn("Add skill files")).clicked() {
+                pick = Some(false);
+            }
+            if ui.add(soft_btn("Add a folder", PRIMARY)).on_hover_text("Adds every SKILL.md inside it").clicked() {
+                pick = Some(true);
+            }
+            if ui.button("Open folder").clicked() {
+                let dir = data::skills_dir();
+                let _ = std::fs::create_dir_all(&dir);
+                let _ = data::open_path(&dir);
+            }
+            if ui.button("Refresh").on_hover_text("Re-read the library folder, if you changed files there").clicked() {
+                reload = true;
+            }
+        });
+        ui.label(RichText::new(&self.skills_note).small().color(PRIMARY));
+        ui.add_space(6.0);
+        if self.skills.is_empty() {
+            Frame::new().fill(CARD).corner_radius(10).inner_margin(Margin::same(14)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new("No skills yet").font(scene::semi(14.0)).color(INK));
+                ui.label(RichText::new("Press Add skill files, or drop SKILL.md files or skill folders onto the window. They're copied into the app, so the originals can move.").small().color(MUTED));
+            });
+        } else {
+            ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                for k in &self.skills {
+                    let users: Vec<String> = self.store.agents.iter().filter(|a| a.skills.contains(&k.id)).map(|a| a.name.clone()).collect();
+                    let col = scene::cat_color(&k.cat);
+                    Frame::new().fill(Color32::WHITE).stroke(Stroke::new(1.0, LINE)).corner_radius(10).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            let (dot, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
+                            ui.painter().circle_filled(dot.center(), 4.0, col);
+                            ui.label(RichText::new(&k.name).font(scene::semi(14.0)).color(INK));
+                            ui.label(RichText::new(&k.cat).small().color(col));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.small_button("Remove").clicked() {
+                                    remove = Some(k.id.clone());
+                                }
+                                if ui.small_button("View").clicked() {
+                                    view = Some(k.id.clone());
+                                }
+                            });
+                        });
+                        if !k.desc.is_empty() {
+                            ui.label(RichText::new(&k.desc).small().color(MUTED));
+                        }
+                        ui.label(RichText::new(if users.is_empty() { "Not loaded by any agent".to_string() } else { format!("Used by {}", users.join(", ")) }).small().color(if users.is_empty() { MUTED } else { PRIMARY }));
+                    });
+                    ui.add_space(4.0);
+                }
+            });
+        }
+        if let Some(folder) = pick {
+            self.pick_skills(folder);
+        }
+        if let Some(id) = view {
+            self.view(&data::skills_dir().join(&id).join("SKILL.md"));
+            if let Some(v) = self.viewer.as_mut() {
+                v.name = format!("Skill: {id}");
+            }
+        }
+        if let Some(id) = remove {
+            let note = match data::remove_skill(&id) {
+                Ok(()) => format!("Removed {id}. Agents that had it keep the name but no longer use it."),
+                Err(e) => format!("Couldn't remove {id}: {e}"),
+            };
+            self.reload_skills();
+            self.skills_note = note;
+        }
+        if reload {
+            self.skills_note.clear();
+            self.reload_skills();
+        }
+    }
+
+    fn outputs_ui(&mut self, ui: &mut egui::Ui, now: f64) {
+        if now - self.outputs_at > 3.0 {
+            self.outputs = data::list_outputs();
+            self.outputs_at = now;
+        }
+        let dir = data::outputs_dir();
+        ui.horizontal(|ui| {
+            heading(ui, "Outputs");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.add(soft_btn("Open folder", PRIMARY)).clicked() {
+                    let _ = std::fs::create_dir_all(&dir);
+                    if let Err(e) = data::open_path(&dir) {
+                        self.out_note = format!("Couldn't open the folder: {e}");
+                    }
+                }
+            });
+        });
+        ui.label(RichText::new(format!("Every finished task is saved in {}. Code blocks are also saved as their own files.", data::short_path(&dir))).small().color(MUTED));
+        if !self.out_note.is_empty() {
+            ui.label(RichText::new(&self.out_note).small().color(PRIMARY));
+        }
+        ui.add_space(6.0);
+        if self.outputs.is_empty() {
+            ui.label(RichText::new("Nothing yet. Give an agent a task, and the result shows up here.").color(MUTED));
+            return;
+        }
+        let mut open: Option<std::path::PathBuf> = None;
+        ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            for f in &self.outputs {
+                let ext = f.name.rsplit('.').next().unwrap_or("").to_uppercase();
+                let r = Frame::new()
+                    .fill(Color32::WHITE)
+                    .stroke(Stroke::new(1.0, LINE))
+                    .corner_radius(10)
+                    .inner_margin(Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            chip(ui, &ext, if ext == "MD" { TEAL } else { PRIMARY });
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new(&f.name).font(scene::semi(13.0)).color(INK));
+                                let kb = (f.size as f64 / 1024.0).max(0.1);
+                                ui.label(RichText::new(format!("{} · {:.1} KB", data::ago(f.modified), kb)).small().color(MUTED));
+                            });
+                        });
+                    })
+                    .response
+                    .interact(Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                if r.clicked() {
+                    open = Some(f.path.clone());
+                }
+                ui.add_space(4.0);
+            }
+        });
+        if let Some(p) = open {
+            self.view(&p);
+        }
+    }
+
+    fn viewer_ui(&mut self, ctx: &egui::Context) {
+        let Some(v) = self.viewer.as_ref() else { return };
+        let mut open = true;
+        let mut note: Option<String> = None;
+        let screen = ctx.content_rect();
+        egui::Window::new(RichText::new(&v.name).font(scene::bold(15.0)).color(INK))
+            .id(egui::Id::new("viewer"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_size(vec2((screen.width() - 120.0).min(820.0), (screen.height() - 140.0).min(620.0)))
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if ui.add(primary_btn("Open")).on_hover_text("Open with its default app").clicked() {
+                        if let Err(e) = data::open_path(&v.path) {
+                            note = Some(format!("Couldn't open it: {e}"));
+                        }
+                    }
+                    if ui.add(soft_btn("Show in folder", PRIMARY)).clicked() {
+                        if let Err(e) = data::show_in_folder(&v.path) {
+                            note = Some(format!("Couldn't open the folder: {e}"));
+                        }
+                    }
+                    if ui.add(soft_btn("Save to Downloads", PRIMARY)).clicked() {
+                        note = Some(match data::download(&v.path) {
+                            Ok(d) => format!("Saved a copy to {}", data::short_path(&d)),
+                            Err(e) => format!("Couldn't save a copy: {e}"),
+                        });
+                    }
+                    if ui.button("Copy text").clicked() {
+                        ui.ctx().copy_text(v.text.clone());
+                        note = Some("Copied.".into());
+                    }
+                });
+                if !v.note.is_empty() {
+                    ui.label(RichText::new(&v.note).small().color(PRIMARY));
+                }
+                ui.add_space(6.0);
+                Frame::new().fill(CARD).corner_radius(10).inner_margin(Margin::same(12)).stroke(Stroke::new(1.0, LINE)).show(ui, |ui| {
+                    ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
+                        let mut t = v.text.as_str();
+                        let mut te = TextEdit::multiline(&mut t).desired_width(f32::INFINITY).frame(Frame::NONE);
+                        if v.code {
+                            te = te.code_editor();
+                        }
+                        ui.add(te);
+                    });
+                });
+            });
+        if let (Some(n), Some(v)) = (note, self.viewer.as_mut()) {
+            v.note = n;
+        }
+        if !open {
+            self.viewer = None;
+        }
     }
 
     fn office_card(&mut self, ui: &mut egui::Ui, now: f64) {
@@ -1362,7 +1723,7 @@ impl App {
             let crew: Vec<Agent> = self.crew(&self.office).into_iter().cloned().collect();
             if crew.is_empty() {
                 heading(ui, "No one here yet");
-                ui.label(RichText::new("Hire agents to fill the desks. Give each a role, instructions, a look and skills from the Arcane Index, then watch them work, meet and take breaks.").color(MUTED));
+                ui.label(RichText::new("Hire agents to fill the desks. Give each a role, instructions, a look and skills from your library, then watch them work, meet and take breaks.").color(MUTED));
             } else {
                 heading(ui, "Team");
                 ui.label(RichText::new("Pick an agent, or click their desk, to give them a task. Drag a skill onto a desk to load it.").small().color(MUTED));
@@ -1434,9 +1795,17 @@ impl App {
             ui.vertical(|ui| {
                 ui.label(RichText::new(&a.name).font(scene::bold(20.0)).color(INK));
                 ui.label(RichText::new(&a.role).color(MUTED));
-                let m = if a.model.is_empty() { self.store.settings.model.clone() } else { a.model.clone() };
-                let e = if a.effort.is_empty() { self.store.settings.effort.clone() } else { a.effort.clone() };
-                ui.label(RichText::new(format!("{} · {e} effort", data::model_name(&m))).small().color(MUTED));
+                let pv = Self::provider_of(&a);
+                let line = if pv == "anthropic" {
+                    let m = if a.model.is_empty() { self.store.settings.model.clone() } else { a.model.clone() };
+                    let e = if a.effort.is_empty() { self.store.settings.effort.clone() } else { a.effort.clone() };
+                    format!("{} · {e} effort", data::model_name(&m))
+                } else {
+                    let m = if a.model.is_empty() { "no model picked".to_string() } else { a.model.clone() };
+                    format!("{} · {m}", data::provider(pv).short)
+                };
+                let warn = !self.ready(pv) || (pv != "anthropic" && a.model.is_empty());
+                ui.label(RichText::new(if warn { format!("{line} · demo until set up") } else { line }).small().color(if warn { AMBER } else { MUTED }));
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| chip(ui, &st, col));
         });
@@ -1544,7 +1913,12 @@ impl App {
                 });
             }
             let mut web = a.web;
-            if ui.checkbox(&mut web, "Search the web for current facts").changed() {
+            let claude = Self::provider_of(&a) == "anthropic";
+            if ui
+                .add_enabled(claude, egui::Checkbox::new(&mut web, "Search the web for current facts"))
+                .on_disabled_hover_text("Web search works with Claude models only")
+                .changed()
+            {
                 if let Some(x) = self.agent_mut(id) {
                     x.web = web;
                 }
@@ -1597,6 +1971,16 @@ impl App {
             if !running {
                 if let Some(t) = a.out_at {
                     ui.label(RichText::new(format!("Finished {}{}", data::ago(t), if a.demo { " · demo run" } else { "" })).small().color(MUTED));
+                }
+                if !a.out_files.is_empty() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Saved to Outputs:").small().color(MUTED));
+                        for n in &a.out_files {
+                            if ui.link(RichText::new(n).small()).on_hover_text("View it").clicked() {
+                                self.view(&data::outputs_dir().join(n));
+                            }
+                        }
+                    });
                 }
             }
         });
@@ -1802,9 +2186,21 @@ impl App {
                 // right: skills
                 ui.vertical(|ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Arcane Index").font(scene::bold(16.0)).color(scene::BRAND));
-                        ui.label(RichText::new(format!("{} skills · drag into the loadout, or double-click", self.skills.len())).small().color(MUTED));
+                        ui.label(RichText::new("Skill library").font(scene::bold(16.0)).color(scene::BRAND));
+                        ui.label(RichText::new(format!("{} skill{} · drag into the loadout, or double-click", self.skills.len(), if self.skills.len() == 1 { "" } else { "s" })).small().color(MUTED));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.button("+ Add skills").on_hover_text("Pick SKILL.md or other .md files. You can also drop files or folders onto the window.").clicked() {
+                                d.pick = true;
+                            }
+                        });
                     });
+                    if self.skills.is_empty() {
+                        Frame::new().fill(CARD).corner_radius(10).inner_margin(Margin::same(12)).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(RichText::new("No skills yet").font(scene::semi(14.0)).color(INK));
+                            ui.label(RichText::new("A skill is a Markdown file (usually SKILL.md) with instructions an agent should follow. Press + Add skills, or drop SKILL.md files or skill folders anywhere on the window. They're copied into the app, so the originals can move.").small().color(MUTED));
+                        });
+                    }
                     ui.add(TextEdit::singleline(&mut d.search).hint_text("Search skills").desired_width(f32::INFINITY));
                     let mut cats: Vec<String> = vec![];
                     for s in &self.skills {
@@ -1846,9 +2242,6 @@ impl App {
                                             ui.painter().circle_filled(dot.center(), 4.0, col);
                                             ui.label(RichText::new(&s.name).font(scene::semi(14.0)).color(if loaded { MUTED } else { INK }));
                                             ui.label(RichText::new(&s.cat).small().color(col));
-                                            if s.body.is_some() {
-                                                ui.label(RichText::new("full text").small().color(GREEN));
-                                            }
                                             if loaded {
                                                 ui.label(RichText::new("loaded").small().color(MUTED));
                                             }
@@ -1898,24 +2291,67 @@ impl App {
                         d.draft.skills.retain(|k| *k != s);
                     }
                     ui.label(RichText::new(&self.skills_note).small().color(MUTED));
-                    ui.checkbox(&mut d.draft.web, "Search the web for current facts");
+                    let pv = Self::provider_of(&d.draft);
+                    let anthropic = pv == "anthropic";
+                    ui.add_enabled_ui(anthropic, |ui| {
+                        ui.checkbox(&mut d.draft.web, "Search the web for current facts")
+                            .on_disabled_hover_text("Web search works with Claude models only");
+                    });
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
+                        ui.label(RichText::new("Provider").font(scene::semi(14.0)));
+                        let mut np = pv.to_string();
+                        egui::ComboBox::from_id_salt("dprov").width(170.0).selected_text(data::provider(pv).name).show_ui(ui, |ui| {
+                            for p in data::PROVIDERS {
+                                let label = if self.ready(p.key) { p.name.to_string() } else { format!("{} · not set up", p.name) };
+                                ui.selectable_value(&mut np, p.key.to_string(), label);
+                            }
+                        });
+                        if np != pv {
+                            d.draft.provider = if np == "anthropic" { String::new() } else { np.clone() };
+                            d.draft.model = if np == "anthropic" {
+                                self.store.settings.model.clone()
+                            } else {
+                                self.store.settings.models.get(&np).and_then(|m| m.first().cloned()).unwrap_or_default()
+                            };
+                        }
                         ui.label(RichText::new("Model").font(scene::semi(14.0)));
-                        let cur = data::MODELS.iter().find(|m| m.0 == d.draft.model).map(|m| format!("{} · {}", m.1, m.2)).unwrap_or_else(|| d.draft.model.clone());
-                        egui::ComboBox::from_id_salt("dmodel").width(250.0).selected_text(cur).show_ui(ui, |ui| {
-                            for (id, name, what) in data::MODELS {
-                                ui.selectable_value(&mut d.draft.model, id.to_string(), format!("{name} · {what}"));
+                        if anthropic {
+                            let cur = data::MODELS.iter().find(|m| m.0 == d.draft.model).map(|m| format!("{} · {}", m.1, m.2)).unwrap_or_else(|| d.draft.model.clone());
+                            egui::ComboBox::from_id_salt("dmodel").width(220.0).selected_text(cur).show_ui(ui, |ui| {
+                                for (id, name, what) in data::MODELS {
+                                    ui.selectable_value(&mut d.draft.model, id.to_string(), format!("{name} · {what}"));
+                                }
+                            });
+                        } else {
+                            let list = self.store.settings.models.get(pv).cloned().unwrap_or_default();
+                            if list.is_empty() {
+                                ui.add(TextEdit::singleline(&mut d.draft.model).desired_width(220.0).hint_text("model id"));
+                            } else {
+                                let cur = if d.draft.model.is_empty() { "Pick a model".to_string() } else { d.draft.model.clone() };
+                                egui::ComboBox::from_id_salt("dmodel").width(220.0).selected_text(cur).height(320.0).show_ui(ui, |ui| {
+                                    for m in &list {
+                                        ui.selectable_value(&mut d.draft.model, m.clone(), m);
+                                    }
+                                });
                             }
-                        });
-                        ui.label(RichText::new("Effort").font(scene::semi(14.0)));
-                        egui::ComboBox::from_id_salt("deffort").width(90.0).selected_text(d.draft.effort.clone()).show_ui(ui, |ui| {
-                            for e in data::EFFORTS {
-                                ui.selectable_value(&mut d.draft.effort, e.to_string(), *e);
-                            }
-                        });
+                        }
                     });
-                    ui.label(RichText::new("Higher effort thinks longer and costs more. Medium suits most tasks.").small().color(MUTED));
+                    if anthropic {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Effort").font(scene::semi(14.0)));
+                            egui::ComboBox::from_id_salt("deffort").width(90.0).selected_text(d.draft.effort.clone()).show_ui(ui, |ui| {
+                                for e in data::EFFORTS {
+                                    ui.selectable_value(&mut d.draft.effort, e.to_string(), *e);
+                                }
+                            });
+                            ui.label(RichText::new("Higher effort thinks longer and costs more. Medium suits most tasks.").small().color(MUTED));
+                        });
+                    } else if !self.ready(pv) {
+                        ui.label(RichText::new(format!("{} isn't set up yet, so this agent runs the demo. Add it in Settings, then press Load models.", data::provider(pv).name)).small().color(AMBER));
+                    } else if self.store.settings.models.get(pv).map(|m| m.is_empty()).unwrap_or(true) {
+                        ui.label(RichText::new("Type a model id, or press Load models in Settings to pick from a list.").small().color(MUTED));
+                    }
                     if d.draft.kind == "manager" {
                         let mut can = !d.draft.no_hire;
                         if ui.checkbox(&mut can, "Can hire teammates when the project needs a role nobody covers").changed() {
@@ -1935,6 +2371,10 @@ impl App {
                 }
             });
         });
+        if d.pick {
+            d.pick = false;
+            self.pick_skills(false);
+        }
         if modal.should_close() {
             close = true;
         }
@@ -1984,6 +2424,8 @@ impl App {
     fn settings_ui(&mut self, ctx: &egui::Context) {
         let mut open = self.settings_open;
         let mut reload = false;
+        let mut load: Option<&'static str> = None;
+        let notes = self.model_notes.clone();
         egui::Window::new(RichText::new("Settings").font(scene::bold(17.0)).color(INK))
             .open(&mut open)
             .collapsible(false)
@@ -1991,40 +2433,55 @@ impl App {
             .default_width(520.0)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
+              let max_h = (ctx.content_rect().height() - 140.0).max(240.0);
+              ScrollArea::vertical().max_height(max_h).min_scrolled_height(max_h.min(600.0)).auto_shrink([false, true]).show(ui, |ui| {
                 let s = &mut self.store.settings;
-                ui.label(RichText::new("Anthropic API key").font(scene::semi(14.0)));
-                if ui.add(TextEdit::singleline(&mut s.api_key).password(true).desired_width(480.0).hint_text("sk-ant-...")).changed() {
-                    self.dirty = true;
-                }
+                ui.label(RichText::new("Providers").font(scene::semi(15.0)));
                 ui.label(RichText::new(format!(
-                    "Create one at console.anthropic.com. It is saved in plain text in {}. Leave it empty to use the ANTHROPIC_API_KEY environment variable{}.",
-                    data::short_path(&data::data_path()),
-                    if std::env::var("ANTHROPIC_API_KEY").map(|k| !k.is_empty()).unwrap_or(false) { " (found)" } else { " (not set)" }
+                    "Add a key for each provider you want to use, then press Load models to see what's available. Pick each agent's provider and model when you hire or edit them. Keys are saved in plain text in {}. An empty key falls back to its environment variable.",
+                    data::short_path(&data::data_path())
                 )).small().color(MUTED));
                 ui.add_space(4.0);
-                ui.label(RichText::new("Each agent has its own model and effort: choose them when you hire or edit an agent.").small().color(MUTED));
-                ui.add_space(8.0);
-                ui.label(RichText::new("Arcane-Index skills folder").font(scene::semi(14.0)));
-                ui.horizontal(|ui| {
-                    if ui.add(TextEdit::singleline(&mut s.skills_dir).desired_width(330.0).hint_text("~\\Arcane-Index\\skills")).changed() {
-                        self.dirty = true;
-                    }
-                    if ui.button("Load").clicked() {
-                        reload = true;
-                    }
-                    if ui.button("Find it").clicked() {
-                        if let Some(dir) = data::guess_dir() {
-                            s.skills_dir = dir;
-                            reload = true;
+                egui::Grid::new("providers").num_columns(4).spacing(vec2(8.0, 6.0)).show(ui, |ui| {
+                    for p in data::PROVIDERS {
+                        ui.label(p.name);
+                        let env_set = !p.env.is_empty() && std::env::var(p.env).map(|v| !v.trim().is_empty()).unwrap_or(false);
+                        let hint = if env_set { format!("using {}", p.env) } else { p.key_hint.to_string() };
+                        let field = match p.key {
+                            "ollama" => ui.add_sized([230.0, 24.0], TextEdit::singleline(&mut s.ollama_url).hint_text(p.base)),
+                            "anthropic" => ui.add_sized([230.0, 24.0], TextEdit::singleline(&mut s.api_key).password(true).hint_text(hint)),
+                            _ => ui.add_sized([230.0, 24.0], TextEdit::singleline(s.keys.entry(p.key.to_string()).or_default()).password(true).hint_text(hint)),
+                        };
+                        if field.changed() {
+                            self.dirty = true;
                         }
+                        if p.key == "anthropic" {
+                            ui.label(RichText::new(format!("{} Claude models", data::MODELS.len())).small().color(MUTED)).on_hover_text("Built in: no need to load them");
+                            ui.label("");
+                        } else {
+                            if ui.button("Load models").clicked() {
+                                load = Some(p.key);
+                            }
+                            let n = s.models.get(p.key).map(|m| m.len()).unwrap_or(0);
+                            let note = notes.get(p.key).cloned().unwrap_or_else(|| if n > 0 { format!("{n} models saved") } else { String::new() });
+                            let bad = !note.is_empty() && !note.contains("model") && note != "Loading...";
+                            ui.label(RichText::new(note).small().color(if bad { RED } else { MUTED }));
+                        }
+                        ui.end_row();
                     }
                 });
-                ui.label(RichText::new(&self.skills_note).small().color(MUTED));
+                ui.add_space(4.0);
+                ui.label(RichText::new("Get keys at console.anthropic.com, platform.openai.com, aistudio.google.com and console.x.ai. Ollama runs models on your own computer and needs no key. Web search and effort work with Claude models only. Skills are managed in the Skills tab.").small().color(MUTED));
+              });
             });
         if reload {
             self.reload_skills();
             self.dirty = true;
         }
+        if let Some(p) = load {
+            self.load_models(p, ctx);
+        }
+
         self.settings_open = open;
     }
 }
@@ -2034,6 +2491,19 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         let now = ctx.input(|i| i.time);
         self.tick(&ctx, now);
+        // skills dropped onto the window go into the library
+        let dropped: Vec<std::path::PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
+        if !dropped.is_empty() {
+            self.import(dropped);
+        }
+        if let Some((_, t)) = self.toast.as_mut() {
+            if t.is_nan() {
+                *t = now + 6.0;
+            }
+        }
+        if self.toast.as_ref().map(|(_, t)| now > *t).unwrap_or(false) {
+            self.toast = None;
+        }
         egui::Panel::top("top")
             .frame(Frame::new().fill(PANEL).inner_margin(Margin::symmetric(16, 10)).stroke(Stroke::new(1.0, LINE)))
             .show(ui, |ui| self.top_bar(ui, now));
@@ -2049,6 +2519,23 @@ impl eframe::App for App {
         }
         if self.settings_open {
             self.settings_ui(&ctx);
+        }
+        self.viewer_ui(&ctx);
+        if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
+            let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("drop")));
+            let r = ctx.content_rect();
+            p.rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(45, 18, 78, 170));
+            p.rect_stroke(r.shrink(14.0), 16.0, Stroke::new(3.0, scene::GOLD), egui::StrokeKind::Inside);
+            p.text(r.center(), Align2::CENTER_CENTER, "Drop skills to add them to your library", scene::bold(26.0), Color32::WHITE);
+        }
+        if let Some((msg, _)) = &self.toast {
+            let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("toast")));
+            let r = ctx.content_rect();
+            let g = p.layout(msg.clone(), scene::semi(14.0), Color32::WHITE, 560.0);
+            let br = egui::Rect::from_center_size(egui::pos2(r.center().x, r.bottom() - 60.0), g.size() + vec2(32.0, 18.0));
+            p.rect_filled(br, 12.0, scene::BRAND);
+            p.galley(br.min + vec2(16.0, 9.0), g, Color32::WHITE);
+            ctx.request_repaint();
         }
         if self.dirty && now - self.last_save > 0.8 {
             self.dirty = false;

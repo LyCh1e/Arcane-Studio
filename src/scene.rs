@@ -103,6 +103,10 @@ impl Map {
         let o = rect.center() - vec2(w * k / 2.0, h * k / 2.0);
         Map { o, k }
     }
+    /// The same mapping with the drawing moved by (dx, dy) canvas units.
+    pub fn shifted(&self, dx: f32, dy: f32) -> Map {
+        Map { o: self.o + vec2(dx * self.k, dy * self.k), k: self.k }
+    }
     pub fn p(&self, x: f32, y: f32) -> Pos2 {
         self.o + vec2(x * self.k, y * self.k)
     }
@@ -208,13 +212,13 @@ impl Place {
     /// Feet position for standing places, hip position for seated ones.
     pub fn xy(self) -> (f32, f32) {
         match self {
-            Place::Whiteboard => (705.0, 130.0),
+            Place::Whiteboard => (705.0, 140.0),
             Place::Meeting => (955.0, 200.0),
             Place::Library => (880.0, 548.0),
             Place::Coffee => (918.0, 312.0),
             Place::PingPong => (800.0, 404.0),
-            Place::Arcade => (675.0, 348.0),
-            Place::Sofa => (712.0, 474.0),
+            Place::Arcade => (675.0, 366.0),
+            Place::Sofa => (712.0, 492.0),
             Place::Beanbag => (955.0, 586.0),
         }
     }
@@ -632,14 +636,22 @@ fn pill(p: &Painter, c: Pos2, text: &str, font: FontId, fg: Color32, bg: Color32
     r
 }
 
+/// Room tags, pinned to the top-left corner inside each room.
 fn labels(p: &Painter, m: &Map) {
     let k = m.k;
     let f = semi((10.5 * k).max(8.0));
-    let bg = Color32::from_rgba_unmultiplied(255, 255, 255, 235);
-    pill(p, m.p(690.0, 236.0), "Meeting room", f.clone(), INK, bg, Some(PRIMARY), k);
-    pill(p, m.p(866.0, 418.0), "Recreation", f.clone(), INK, bg, Some(TEAL), k);
-    pill(p, m.p(705.0, 598.0), "Rest area", f.clone(), INK, bg, Some(CORAL), k);
-    pill(p, m.p(290.0, 100.0), "Work area", f, INK, bg, Some(GOLD), k);
+    let bg = Color32::from_rgba_unmultiplied(255, 255, 255, 240);
+    for (x, y, text, dot) in [
+        (16.0, 16.0, "Work area", GOLD),
+        (636.0, 16.0, "Meeting room", PRIMARY),
+        (636.0, 258.0, "Recreation", TEAL),
+        (636.0, 438.0, "Rest area", CORAL),
+    ] {
+        let g = p.layout_no_wrap(text.to_string(), f.clone(), INK);
+        let size = g.size() + vec2(28.0 * k, 7.0 * k);
+        let c = m.p(x, y) + size / 2.0;
+        pill(p, c, text, f.clone(), INK, bg, Some(dot), k);
+    }
 }
 
 // ---------------- furniture ----------------
@@ -715,7 +727,7 @@ fn work_area(p: &Painter, m: &Map, office: &OfficeView) {
         p.image(tex, lr, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
     }
     p.galley(pos2(r.left() + 17.0 * k + logo_w, c.y - g.size().y / 2.0 - 1.0 * k), g, INK);
-    plant(p, m, 34.0, 34.0, 18.0);
+    plant(p, m, 34.0, 66.0, 18.0);
     plant(p, m, 546.0, 34.0, 16.0);
     plant(p, m, 34.0, 588.0, 18.0);
     plant(p, m, 546.0, 588.0, 18.0);
@@ -749,37 +761,38 @@ fn meeting_room(p: &Painter, m: &Map, t: f64, board_busy: bool, meeting: bool) {
     let k = m.k;
     let t = t as f32;
     // whiteboard on the wall
-    let b = m.r(645.0, 16.0, 765.0, 92.0);
+    let mw = m.shifted(0.0, 20.0);
+    let b = mw.r(645.0, 16.0, 765.0, 92.0);
     shadow(p, b, 3.0 * k, k, 1.0);
-    p.rect_filled(b, cr(m, 3.0), Color32::from_rgb(196, 200, 210));
+    p.rect_filled(b, cr(&mw, 3.0), Color32::from_rgb(196, 200, 210));
     let inner = b.shrink(3.5 * k);
     vgrad(p, inner, Color32::WHITE, Color32::from_rgb(242, 244, 248));
     for (x, y, c) in [(652.0, 24.0, CORAL), (666.0, 24.0, GOLD), (652.0, 40.0, TEAL), (680.0, 24.0, PRIMARY), (666.0, 40.0, GOLD)] {
-        let r = m.r(x, y, x + 11.0, y + 11.0);
+        let r = mw.r(x, y, x + 11.0, y + 11.0);
         p.rect_filled(r.translate(vec2(0.6, 0.8) * k), 0.0, Color32::from_black_alpha(20));
         p.rect_filled(r, 0.0, light(c, 0.45));
-        p.line_segment([m.p(x + 2.0, y + 4.0), m.p(x + 9.0, y + 4.0)], Stroke::new(0.7 * k, a(dark(c, 0.6), 0.6)));
-        p.line_segment([m.p(x + 2.0, y + 7.0), m.p(x + 7.0, y + 7.0)], Stroke::new(0.7 * k, a(dark(c, 0.6), 0.6)));
+        p.line_segment([mw.p(x + 2.0, y + 4.0), mw.p(x + 9.0, y + 4.0)], Stroke::new(0.7 * k, a(dark(c, 0.6), 0.6)));
+        p.line_segment([mw.p(x + 2.0, y + 7.0), mw.p(x + 7.0, y + 7.0)], Stroke::new(0.7 * k, a(dark(c, 0.6), 0.6)));
     }
     for (i, h) in [18.0, 30.0, 24.0, 38.0].iter().enumerate() {
         let x = 700.0 + i as f32 * 13.0;
-        p.rect_filled(m.r(x, 82.0 - h, x + 9.0, 82.0), 0.0, a([PRIMARY, TEAL, CORAL, GOLD][i], 0.75));
+        p.rect_filled(mw.r(x, 82.0 - h, x + 9.0, 82.0), 0.0, a([PRIMARY, TEAL, CORAL, GOLD][i], 0.75));
     }
-    p.line_segment([m.p(697.0, 82.5), m.p(754.0, 82.5)], Stroke::new(0.8 * k, MUTED));
+    p.line_segment([mw.p(697.0, 82.5), mw.p(754.0, 82.5)], Stroke::new(0.8 * k, MUTED));
     let grow = if board_busy { (t * 0.4).fract() } else { 1.0 };
     let pts: Vec<Pos2> = (0..=20)
         .take((grow * 20.0) as usize + 1)
         .map(|i| {
             let f = i as f32 / 20.0;
-            m.p(650.0 + f * 40.0, 76.0 - (f * 6.0).sin() * 7.0 - f * 6.0)
+            mw.p(650.0 + f * 40.0, 76.0 - (f * 6.0).sin() * 7.0 - f * 6.0)
         })
         .collect();
     p.add(Shape::line(pts, Stroke::new(1.5 * k, PRIMARY)));
     // marker tray
-    p.rect_filled(m.r(672.0, 92.0, 740.0, 97.0), cr(m, 1.0), Color32::from_rgb(170, 174, 186));
+    p.rect_filled(mw.r(672.0, 92.0, 740.0, 97.0), cr(&mw, 1.0), Color32::from_rgb(170, 174, 186));
     for (i, c) in [RED, PRIMARY, Color32::from_rgb(40, 40, 50), GREEN].iter().enumerate() {
         let x = 680.0 + i as f32 * 13.0;
-        p.rect_filled(m.r(x, 92.5, x + 9.0, 95.5), cr(m, 1.0), *c);
+        p.rect_filled(mw.r(x, 92.5, x + 9.0, 95.5), cr(&mw, 1.0), *c);
     }
     // big screen
     let tv = m.r(800.0, 16.0, 900.0, 72.0);
@@ -849,33 +862,34 @@ fn rec_room(p: &Painter, m: &Map, t: f64, ping: bool, arcade: bool, coffee: bool
     let k = m.k;
     let t = t as f32;
     // arcade cabinet
-    let ab = m.r(648.0, 256.0, 702.0, 312.0);
+    let ma = m.shifted(0.0, 22.0);
+    let ab = ma.r(648.0, 256.0, 702.0, 312.0);
     shadow(p, ab, 5.0 * k, k, 1.0);
-    p.rect_filled(ab, cr(m, 5.0), BRAND);
+    p.rect_filled(ab, cr(&ma, 5.0), BRAND);
     for (i, c) in [GOLD, CORAL, TEAL].iter().enumerate() {
         let y = 300.0 + i as f32 * 3.0;
-        p.line_segment([m.p(650.0, y), m.p(700.0, y)], Stroke::new(1.5 * k, a(*c, 0.8)));
+        p.line_segment([ma.p(650.0, y), ma.p(700.0, y)], Stroke::new(1.5 * k, a(*c, 0.8)));
     }
-    p.rect_filled(m.r(652.0, 258.0, 698.0, 263.0), cr(m, 2.0), GOLD);
-    let scr = m.r(656.0, 265.0, 694.0, 289.0);
-    p.rect_filled(scr, cr(m, 2.0), Color32::from_rgb(10, 14, 30));
+    p.rect_filled(ma.r(652.0, 258.0, 698.0, 263.0), cr(&ma, 2.0), GOLD);
+    let scr = ma.r(656.0, 265.0, 694.0, 289.0);
+    p.rect_filled(scr, cr(&ma, 2.0), Color32::from_rgb(10, 14, 30));
     let glowk = if arcade { 1.0 } else { 0.45 };
     for row in 0..2 {
         for col in 0..4 {
             let x = 661.0 + col as f32 * 8.0 + if arcade { (t * 2.0).sin() * 3.0 } else { 0.0 };
             let y = 269.0 + row as f32 * 6.0;
-            p.rect_filled(m.r(x, y, x + 5.0, y + 3.0), 0.0, a([Color32::from_rgb(120, 240, 200), Color32::from_rgb(250, 120, 200)][row], glowk));
+            p.rect_filled(ma.r(x, y, x + 5.0, y + 3.0), 0.0, a([Color32::from_rgb(120, 240, 200), Color32::from_rgb(250, 120, 200)][row], glowk));
         }
     }
     if arcade {
         let bx = 662.0 + ((t * 1.7).sin() * 0.5 + 0.5) * 26.0;
-        p.rect_filled(m.r(bx, 284.0, bx + 6.0, 287.0), 0.0, Color32::WHITE);
+        p.rect_filled(ma.r(bx, 284.0, bx + 6.0, 287.0), 0.0, Color32::WHITE);
         glow(p, scr.center(), 30.0 * k, Color32::from_rgb(120, 240, 200), 1.0);
     }
-    p.circle_filled(m.p(664.0, 296.0), 3.5 * k, Color32::from_rgb(30, 30, 40));
-    p.circle_filled(m.p(664.0, 294.5), 2.2 * k, RED);
-    p.circle_filled(m.p(680.0, 296.0), 2.6 * k, CORAL);
-    p.circle_filled(m.p(688.0, 296.0), 2.6 * k, GOLD);
+    p.circle_filled(ma.p(664.0, 296.0), 3.5 * k, Color32::from_rgb(30, 30, 40));
+    p.circle_filled(ma.p(664.0, 294.5), 2.2 * k, RED);
+    p.circle_filled(ma.p(680.0, 296.0), 2.6 * k, CORAL);
+    p.circle_filled(ma.p(688.0, 296.0), 2.6 * k, GOLD);
     // ping pong table
     let tb = m.r(740.0, 306.0, 860.0, 370.0);
     shadow(p, tb, 3.0 * k, k, 1.2);
@@ -957,23 +971,24 @@ fn rest_area(p: &Painter, m: &Map, accent: Color32, t: f64) {
     // floor lamp glow
     glow(p, m.p(830.0, 452.0), 60.0 * k, Color32::from_rgb(255, 214, 140), 1.4 + 0.1 * (t * 0.5).sin());
     // sofa against the top wall
-    let body = m.r(650.0, 436.0, 810.0, 490.0);
+    let msf = m.shifted(0.0, 20.0);
+    let body = msf.r(650.0, 436.0, 810.0, 490.0);
     shadow(p, body, 8.0 * k, k, 1.2);
-    p.rect_filled(m.r(656.0, 436.0, 804.0, 458.0), cr(m, 7.0), dark(accent, 0.62));
+    p.rect_filled(msf.r(656.0, 436.0, 804.0, 458.0), cr(&msf, 7.0), dark(accent, 0.62));
     for i in 0..6 {
-        p.circle_filled(m.p(672.0 + i as f32 * 24.0, 446.0), 1.3 * k, dark(accent, 0.45));
+        p.circle_filled(msf.p(672.0 + i as f32 * 24.0, 446.0), 1.3 * k, dark(accent, 0.45));
     }
     for (x0, x1) in [(664.0, 730.0), (730.0, 796.0)] {
-        let c = m.r(x0, 452.0, x1, 486.0);
+        let c = msf.r(x0, 452.0, x1, 486.0);
         block(p, c, 6.0 * k, sofa, k);
-        p.line_segment([m.p(x0 + 6.0, 470.0), m.p(x1 - 6.0, 470.0)], Stroke::new(0.8 * k, a(dark(accent, 0.6), 0.5)));
+        p.line_segment([msf.p(x0 + 6.0, 470.0), msf.p(x1 - 6.0, 470.0)], Stroke::new(0.8 * k, a(dark(accent, 0.6), 0.5)));
     }
     for x in [650.0, 792.0] {
-        block(p, m.r(x, 440.0, x + 18.0, 490.0), 7.0 * k, dark(accent, 0.72), k);
+        block(p, msf.r(x, 440.0, x + 18.0, 490.0), 7.0 * k, dark(accent, 0.72), k);
     }
     // throw pillows
     for (x, c, rot) in [(676.0, GOLD, 0.25_f32), (780.0, light(CORAL, 0.2), -0.3)] {
-        let ctr = m.p(x, 458.0);
+        let ctr = msf.p(x, 458.0);
         let pts: Vec<Pos2> = [(-8.0, -7.0), (8.0, -7.0), (8.0, 7.0), (-8.0, 7.0)]
             .iter()
             .map(|(px, py): &(f32, f32)| ctr + vec2(px * rot.cos() - py * rot.sin(), px * rot.sin() + py * rot.cos()) * k)
@@ -981,16 +996,16 @@ fn rest_area(p: &Painter, m: &Map, accent: Color32, t: f64) {
         p.add(Shape::convex_polygon(pts, c, Stroke::new(1.0 * k, dark(c, 0.8))));
     }
     // coffee table with books, a mug and a succulent
-    let ct = m.r(700.0, 506.0, 770.0, 532.0);
+    let ct = msf.r(700.0, 506.0, 770.0, 532.0);
     shadow(p, ct, 8.0 * k, k, 1.0);
-    p.rect_filled(ct, cr(m, 8.0), OAK);
-    p.rect_stroke(ct, cr(m, 8.0), Stroke::new(1.0 * k, DESK_EDGE), StrokeKind::Inside);
-    p.rect_filled(m.r(708.0, 510.0, 728.0, 524.0), cr(m, 1.0), light(CORAL, 0.25));
-    p.rect_filled(m.r(710.0, 512.0, 730.0, 526.0), cr(m, 1.0), light(TEAL, 0.25));
-    mug(p, m, 744.0, 519.0, Color32::WHITE, None);
-    p.circle_filled(m.p(760.0, 516.0), 4.0 * k, POT);
+    p.rect_filled(ct, cr(&msf, 8.0), OAK);
+    p.rect_stroke(ct, cr(&msf, 8.0), Stroke::new(1.0 * k, DESK_EDGE), StrokeKind::Inside);
+    p.rect_filled(msf.r(708.0, 510.0, 728.0, 524.0), cr(&msf, 1.0), light(CORAL, 0.25));
+    p.rect_filled(msf.r(710.0, 512.0, 730.0, 526.0), cr(&msf, 1.0), light(TEAL, 0.25));
+    mug(p, &msf, 744.0, 519.0, Color32::WHITE, None);
+    p.circle_filled(msf.p(760.0, 516.0), 4.0 * k, POT);
     for i in 0..5 {
-        leaf(p, m.p(760.0, 516.0), i as f32 * 1.26, 6.0 * k, 2.0 * k, LEAF2);
+        leaf(p, msf.p(760.0, 516.0), i as f32 * 1.26, 6.0 * k, 2.0 * k, LEAF2);
     }
     // floor lamp
     let lc = m.p(830.0, 448.0);
