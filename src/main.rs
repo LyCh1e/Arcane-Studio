@@ -1,0 +1,2096 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+//! Agent Studio: create AI agents, load Arcane Index skills into them, and watch them work.
+
+mod api;
+mod data;
+mod scene;
+
+use api::{Ev, Outcome, Req};
+use data::{Agent, Msg, Office, Skill, Spot, Store};
+use eframe::egui::{
+    self, Align, Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Frame, Id, Key,
+    KeyboardShortcut, Layout, Margin, Modifiers, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, Theme,
+    Vec2, pos2, vec2,
+};
+use scene::{Act, Place, AMBER, GOLD, GREEN, INK, MUTED, PRIMARY, RED, TEAL};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
+
+const PANEL: Color32 = Color32::WHITE;
+const CARD: Color32 = Color32::from_rgb(250, 248, 245);
+const LINE: Color32 = Color32::from_rgb(232, 226, 218);
+const NAMES: [&str; 24] = [
+    "Ada", "Milo", "Rui", "Noor", "Juno", "Kofi", "Lena", "Ines", "Tomas", "Yuki", "Sami", "Bea", "Omar", "Priya", "Leo",
+    "Mei", "Ravi", "Zoe", "Hugo", "Asha", "Finn", "Lina", "Theo", "Nia",
+];
+const ICON: &[u8] = include_bytes!("../assets/icon.png");
+
+fn main() -> eframe::Result {
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("Agent Studio")
+        .with_inner_size([1440.0, 880.0])
+        .with_min_inner_size([980.0, 640.0]);
+    if let Ok(icon) = eframe::icon_data::from_png_bytes(ICON) {
+        viewport = viewport.with_icon(Arc::new(icon));
+    }
+    let opts = eframe::NativeOptions { viewport, ..Default::default() };
+    eframe::run_native("Agent Studio", opts, Box::new(|cc| Ok(Box::new(App::new(&cc.egui_ctx)))))
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Phase {
+    Idle,
+    Reading,
+    WalkOut,
+    AtSpot,
+    WalkBack,
+    Thinking,
+    Typing,
+    Done,
+    Error,
+    Stretch,
+    Look,
+}
+
+#[derive(Clone)]
+struct From {
+    name: String,
+    role: String,
+    text: String,
+    /// True when this comes from a manager's plan rather than a teammate's finished work.
+    assign: bool,
+}
+
+struct Start {
+    task: String,
+    from: Option<From>,
+    depth: u8,
+    chat: bool,
+}
+
+struct Rt {
+    phase: Phase,
+    t0: f64,
+    run: u64,
+    busy: bool,
+    chat: bool,
+    text: String,
+    result: Option<Result<Outcome, String>>,
+    cancel: Arc<AtomicBool>,
+    place: Option<Place>,
+    route: Vec<(f32, f32)>,
+    walk: f64,
+    dwell: f64,
+    on_break: bool,
+    from: Option<String>,
+    depth: u8,
+    err: String,
+    finished: bool,
+    pending: Option<Start>,
+}
+
+impl Default for Rt {
+    fn default() -> Self {
+        Rt {
+            phase: Phase::Idle,
+            t0: 0.0,
+            run: 0,
+            busy: false,
+            chat: false,
+            text: String::new(),
+            result: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            place: None,
+            route: vec![],
+            walk: 1.5,
+            dwell: 2.6,
+            on_break: false,
+            from: None,
+            depth: 0,
+            err: String::new(),
+            finished: false,
+            pending: None,
+        }
+    }
+}
+
+impl Rt {
+    fn set_place(&mut self, slot: usize, place: Option<Place>, jitter: f32) {
+        self.place = place;
+        if let Some(p) = place {
+            self.route = scene::route(slot, p, jitter);
+            self.walk = (scene::route_len(&self.route) / scene::SPEED).clamp(0.8, 4.5) as f64;
+        }
+    }
+}
+
+struct Flight {
+    from_office: String,
+    to_office: String,
+    to_id: String,
+    from_slot: usize,
+    to_slot: usize,
+    t0: f64,
+    col: Color32,
+    payload: From,
+    task: Option<String>,
+    depth: u8,
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum Tab {
+    Task,
+    Chat,
+}
+
+struct Dialog {
+    editing: Option<String>,
+    draft: Agent,
+    search: String,
+    cat: Option<String>,
+}
+
+/// Drag-and-drop payload: a skill id.
+struct SkillDrag(String);
+
+struct App {
+    store: Store,
+    office: String,
+    skills: Vec<Skill>,
+    skills_note: String,
+    rt: HashMap<String, Rt>,
+    sel: Option<String>,
+    tab: Tab,
+    tx: Sender<Ev>,
+    rx: Receiver<Ev>,
+    next_run: u64,
+    flights: Vec<Flight>,
+    dirty: bool,
+    last_save: f64,
+    save_err: Option<String>,
+    dialog: Option<Dialog>,
+    settings_open: bool,
+    chat_input: String,
+    deleted: Option<(Agent, f64)>,
+    rng: u64,
+    next_fidget: f64,
+    logo: Option<egui::TextureHandle>,
+}
+
+fn new_id(salt: u64) -> String {
+    format!("{:x}{:04x}", data::now_secs(), salt % 0xffff)
+}
+
+impl App {
+    fn new(ctx: &egui::Context) -> Self {
+        setup_style(ctx);
+        let mut store = data::load();
+        if store.offices.is_empty() {
+            store.offices.push(Office { id: "hq".into(), name: "HQ".into(), color: 0, ..Default::default() });
+        }
+        store.offices.truncate(data::MAX_OFFICES);
+        let ids: Vec<String> = store.offices.iter().map(|o| o.id.clone()).collect();
+        for o in store.offices.iter_mut() {
+            let me = o.id.clone();
+            o.links.retain(|l| ids.contains(l) && *l != me);
+        }
+        let first = store.offices[0].id.clone();
+        // every agent belongs to a real office and has its own desk there
+        let mut used: Vec<(String, usize)> = vec![];
+        let mut keep = vec![];
+        for mut a in std::mem::take(&mut store.agents) {
+            if !store.offices.iter().any(|o| o.id == a.office) {
+                a.office = first.clone();
+            }
+            if a.slot > 7 || used.contains(&(a.office.clone(), a.slot)) {
+                match (0..8).find(|i| !used.contains(&(a.office.clone(), *i))) {
+                    Some(s) => a.slot = s,
+                    None => continue,
+                }
+            }
+            used.push((a.office.clone(), a.slot));
+            keep.push(a);
+        }
+        store.agents = keep;
+        let logo = eframe::icon_data::from_png_bytes(ICON).ok().map(|ic| {
+            let img = egui::ColorImage::from_rgba_unmultiplied([ic.width as usize, ic.height as usize], &ic.rgba);
+            ctx.load_texture("logo", img, egui::TextureOptions::LINEAR)
+        });
+        let (tx, rx) = channel();
+        let mut app = App {
+            store,
+            office: first,
+            skills: data::builtin_skills(),
+            skills_note: String::new(),
+            rt: HashMap::new(),
+            sel: None,
+            tab: Tab::Task,
+            tx,
+            rx,
+            next_run: 0,
+            flights: vec![],
+            dirty: false,
+            last_save: 0.0,
+            save_err: None,
+            dialog: None,
+            settings_open: false,
+            chat_input: String::new(),
+            deleted: None,
+            rng: data::now_secs() | 1,
+            next_fidget: 4.0,
+            logo,
+        };
+        if app.store.settings.skills_dir.is_empty() {
+            if let Some(d) = data::guess_dir() {
+                app.store.settings.skills_dir = d;
+            }
+        }
+        app.reload_skills();
+        app
+    }
+
+    fn rand(&mut self) -> f32 {
+        self.rng ^= self.rng << 13;
+        self.rng ^= self.rng >> 7;
+        self.rng ^= self.rng << 17;
+        (self.rng % 10_000) as f32 / 10_000.0
+    }
+
+    fn reload_skills(&mut self) {
+        self.skills = data::builtin_skills();
+        let dir = self.store.settings.skills_dir.trim().to_string();
+        self.skills_note = if dir.is_empty() {
+            "Built-in catalog: skill descriptions only. Point Settings at your Arcane-Index skills folder to give agents the full skill text.".into()
+        } else {
+            match data::load_dir(&dir, &mut self.skills) {
+                Ok(n) => format!("Loaded the full text of {n} skills from {dir}"),
+                Err(e) => format!("{e}. Using the built-in catalog (descriptions only)."),
+            }
+        };
+    }
+
+    fn key(&self) -> String {
+        let k = self.store.settings.api_key.trim().to_string();
+        if k.is_empty() {
+            std::env::var("ANTHROPIC_API_KEY").unwrap_or_default()
+        } else {
+            k
+        }
+    }
+
+    fn skill(&self, id: &str) -> Option<&Skill> {
+        self.skills.iter().find(|s| s.id == id)
+    }
+
+    fn skill_cols(&self, a: &Agent) -> Vec<Color32> {
+        a.skills.iter().map(|id| scene::cat_color(self.skill(id).map(|s| s.cat.as_str()).unwrap_or(""))).collect()
+    }
+
+    fn agent(&self, id: &str) -> Option<&Agent> {
+        self.store.agents.iter().find(|a| a.id == id)
+    }
+
+    fn agent_mut(&mut self, id: &str) -> Option<&mut Agent> {
+        self.store.agents.iter_mut().find(|a| a.id == id)
+    }
+
+    fn office_ref(&self, id: &str) -> Option<&Office> {
+        self.store.offices.iter().find(|o| o.id == id)
+    }
+
+    fn cur_office(&self) -> &Office {
+        self.office_ref(&self.office).unwrap_or(&self.store.offices[0])
+    }
+
+    fn accent(&self, id: &str) -> Color32 {
+        scene::ACCENTS[self.office_ref(id).map(|o| o.color).unwrap_or(0) % scene::ACCENTS.len()]
+    }
+
+    /// Offices connected to this one.
+    fn linked(&self, office: &str) -> Vec<&Office> {
+        let links = self.office_ref(office).map(|o| o.links.clone()).unwrap_or_default();
+        self.store.offices.iter().filter(|o| links.contains(&o.id)).collect()
+    }
+
+    /// Agents in this office and its connected offices.
+    fn reach(&self, office: &str) -> Vec<&Agent> {
+        let links = self.office_ref(office).map(|o| o.links.clone()).unwrap_or_default();
+        self.store.agents.iter().filter(|a| a.office == office || links.contains(&a.office)).collect()
+    }
+
+    fn office_name(&self, id: &str) -> String {
+        self.office_ref(id).map(|o| o.name.clone()).unwrap_or_default()
+    }
+
+    fn set_link(&mut self, a: &str, b: &str, on: bool) {
+        for (x, y) in [(a, b), (b, a)] {
+            if let Some(o) = self.store.offices.iter_mut().find(|o| o.id == x) {
+                o.links.retain(|l| l != y);
+                if on {
+                    o.links.push(y.to_string());
+                }
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn crew(&self, office: &str) -> Vec<&Agent> {
+        self.store.agents.iter().filter(|a| a.office == office).collect()
+    }
+
+    fn is_manager(a: &Agent) -> bool {
+        a.kind == "manager"
+    }
+
+    fn free_slot(&self, office: &str, pref: Option<usize>) -> Option<usize> {
+        let taken = |i: usize| self.store.agents.iter().any(|a| a.office == office && a.slot == i);
+        pref.filter(|&p| p < 8 && !taken(p)).or_else(|| (0..8).find(|&i| !taken(i)))
+    }
+
+    fn new_agent(&mut self, kind_key: &str) -> Agent {
+        let k = data::kind(kind_key);
+        let n = self.store.agents.len();
+        let salt = (self.rand() * 60000.0) as u64 + n as u64;
+        let name = NAMES
+            .iter()
+            .find(|nm| !self.store.agents.iter().any(|a| a.name == **nm))
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("Agent {}", n + 1));
+        Agent {
+            id: new_id(salt),
+            name,
+            kind: k.key.into(),
+            role: k.role.into(),
+            ins: k.ins.into(),
+            shirt: data::SHIRTS[n % data::SHIRTS.len()],
+            skin: data::SKINS[(n * 2) % data::SKINS.len()],
+            hair: (n % 5) as u8,
+            hair_c: data::HAIRC[n % data::HAIRC.len()],
+            visor: n % 3 == 1,
+            office: self.office.clone(),
+            slot: self.free_slot(&self.office, None).unwrap_or(0),
+            web: k.web,
+            skills: k.skills.iter().filter(|s| self.skill(s).is_some()).map(|s| s.to_string()).collect(),
+            created: data::now_secs(),
+            ..Default::default()
+        }
+    }
+
+    fn hire(&mut self, a: Agent) -> String {
+        let id = a.id.clone();
+        self.store.agents.push(a);
+        id
+    }
+
+    fn starter_crew(&mut self) {
+        let mut ids = vec![];
+        for k in ["manager", "researcher", "writer", "editor"] {
+            if self.crew(&self.office.clone()).len() >= 8 {
+                break;
+            }
+            let a = self.new_agent(k);
+            ids.push(self.hire(a));
+        }
+        if ids.len() == 4 {
+            let (r, w, e) = (ids[1].clone(), ids[2].clone(), ids[3].clone());
+            if let Some(x) = self.agent_mut(&r) {
+                x.handoff = Some(w.clone());
+            }
+            if let Some(x) = self.agent_mut(&w) {
+                x.handoff = Some(e);
+            }
+        }
+        let oid = self.office.clone();
+        if let Some(o) = self.store.offices.iter_mut().find(|o| o.id == oid) {
+            if o.project.trim().is_empty() {
+                o.project = "A friendly 250-word blog post for cafe owners on practical ways to cut their energy bill.".into();
+            }
+        }
+        self.sel = ids.first().cloned();
+        self.dirty = true;
+    }
+
+    fn add_office(&mut self) {
+        let n = self.store.offices.len();
+        if n >= data::MAX_OFFICES {
+            return;
+        }
+        let used: Vec<usize> = self.store.offices.iter().map(|o| o.color).collect();
+        let color = (0..scene::ACCENTS.len()).find(|c| !used.contains(c)).unwrap_or(n);
+        let salt = (self.rand() * 60000.0) as u64;
+        let o = Office { id: new_id(salt), name: format!("Office {}", n + 1), color, ..Default::default() };
+        self.office = o.id.clone();
+        self.store.offices.push(o);
+        self.select(None);
+        self.dirty = true;
+    }
+
+    // ---------- prompts ----------
+
+    fn system_for(&self, a: &Agent, chat: bool) -> String {
+        let office = self.office_ref(&a.office);
+        let mut s = format!("You are {}, the {} on a small AI team in Agent Studio. {}\n", a.name, a.role, a.ins);
+        if let Some(o) = office.filter(|o| !o.project.trim().is_empty()) {
+            s.push_str(&format!("\nYour office, {}, is working on this project: {}\n", o.name, o.project.trim()));
+        }
+        let linked = self.linked(&a.office);
+        if !linked.is_empty() {
+            s.push_str("\nYour office is connected to other offices working on the same overall project, each on a different aspect, in parallel:\n");
+            for o in &linked {
+                let team: Vec<String> = self.crew(&o.id).iter().map(|t| format!("{} ({})", t.name, t.role)).collect();
+                s.push_str(&format!(
+                    "- {}: {}. Team: {}\n",
+                    o.name,
+                    if o.project.trim().is_empty() { "no aspect written down yet" } else { o.project.trim() },
+                    if team.is_empty() { "nobody yet".to_string() } else { team.join(", ") }
+                ));
+            }
+            let mut notes = String::new();
+            for t in self.store.agents.iter().filter(|t| linked.iter().any(|o| o.id == t.office) && !t.out.trim().is_empty()) {
+                let body: String = t.out.chars().take(900).collect();
+                let more = if t.out.chars().count() > 900 { " [...]" } else { "" };
+                notes.push_str(&format!("\n<work from=\"{}\" role=\"{}\" office=\"{}\">\n{}{}\n</work>\n", t.name, t.role, self.office_name(&t.office), body, more));
+                if notes.len() > 6000 {
+                    break;
+                }
+            }
+            if !notes.is_empty() {
+                s.push_str("\nLatest work from the connected offices. Build on it, avoid duplicating it, and point out anything that conflicts with your part:\n");
+                s.push_str(&notes);
+            }
+        }
+        if !a.skills.is_empty() {
+            s.push_str("\nYou have these skills loaded from the Arcane Index. Apply each one where it fits the work. You cannot read files, run commands or open the user's vault, so apply each skill's method to the material in this conversation, and say briefly when a step needs access you lack.\n");
+            for id in &a.skills {
+                if let Some(sk) = self.skill(id) {
+                    match &sk.body {
+                        Some(b) => s.push_str(&format!("\n<skill name=\"{}\">\n{}\n</skill>\n", sk.name, b)),
+                        None => s.push_str(&format!("\n<skill name=\"{}\">{}</skill>\n", sk.name, sk.desc)),
+                    }
+                }
+            }
+        }
+        if Self::is_manager(a) {
+            let team: Vec<&Agent> = self.reach(&a.office).into_iter().filter(|t| t.id != a.id && !Self::is_manager(t)).collect();
+            if team.is_empty() {
+                s.push_str("\nYour office has no other agents yet, so plan the work and note who you would need to hire.\n");
+            } else {
+                s.push_str("\nYour team in this office:\n");
+                for t in &team {
+                    let feeds = t.handoff.as_ref().and_then(|h| self.agent(h)).map(|h| format!(" When done, their work passes to {} automatically.", h.name)).unwrap_or_default();
+                    let wh = if t.office != a.office { format!(", in {}", self.office_name(&t.office)) } else { String::new() };
+                    s.push_str(&format!("- {} ({}{}): {}{}\n", t.name, t.role, wh, t.ins, feeds));
+                }
+                if !chat {
+                    if !linked.is_empty() {
+                        s.push_str("\nPeople in connected offices are listed too. Assign them work only when it belongs to their office's aspect; their own manager may also be planning, so keep it complementary.\n");
+                    }
+                    s.push_str("\nWrite a short plan in plain text. Then end with one line for each teammate you are giving work to, in exactly this form:\nASSIGN Name: what they should do, in one or two sentences\nA teammate who receives work from another teammate gets it automatically; you can still ASSIGN them a line, and it becomes their instructions for when that work arrives.\n");
+                }
+            }
+        }
+        if chat {
+            if !a.out.is_empty() {
+                s.push_str(&format!("\nYour most recent finished work:\n\"\"\"\n{}\n\"\"\"\n", a.out));
+            }
+            if !a.task.is_empty() {
+                s.push_str(&format!("\nYour current task: {}\n", a.task));
+            }
+            s.push_str("\nYou are chatting with the person who runs the company. Reply in character, conversationally and briefly, in plain text.");
+        } else {
+            s.push_str("\nReply with the finished work only, in plain text. Short headings and dashes for lists are fine; no markdown symbols such as ** or #.");
+        }
+        s
+    }
+
+    fn task_msg(task: &str, from: &Option<From>) -> String {
+        let mut m = String::new();
+        if let Some(f) = from {
+            if f.assign {
+                m.push_str(&format!("Your manager {} shared the plan:\n\"\"\"\n{}\n\"\"\"\n\n", f.name, f.text));
+            } else {
+                m.push_str(&format!("Your teammate {} ({}) handed you their finished work:\n\"\"\"\n{}\n\"\"\"\n\n", f.name, f.role, f.text));
+            }
+        }
+        let t = if !task.trim().is_empty() {
+            task.trim().to_string()
+        } else if from.is_some() {
+            "Do your part with the work above, following your role.".into()
+        } else {
+            "Introduce yourself and say what you can do.".into()
+        };
+        m.push_str(&format!("{}: {t}", if from.as_ref().map(|f| f.assign).unwrap_or(false) { "Your assignment" } else { "Your task" }));
+        m
+    }
+
+    fn demo_text(&self, a: &Agent, task: &str) -> String {
+        if Self::is_manager(a) {
+            let team: Vec<&Agent> = self.crew(&a.office).into_iter().filter(|t| t.id != a.id && !Self::is_manager(t)).collect();
+            let mut s = format!(
+                "Demo plan: no API key is set, so {} is showing how a manager splits work.\n\nProject: {}\n\nAdd your Anthropic API key in Settings for a real plan.\n",
+                a.name,
+                if task.is_empty() { "the office project" } else { task }
+            );
+            for t in team {
+                s.push_str(&format!("\nASSIGN {}: Do the {} part of the project.", t.name, t.role.to_lowercase()));
+            }
+            return s;
+        }
+        format!(
+            "Demo output: no API key is set, so {} is showing what a run looks like.\n\nAdd your Anthropic API key in Settings to have {} do real work on:\n\"{}\"\n\nSkills loaded: {}",
+            a.name,
+            a.name,
+            if task.is_empty() { "their standing task" } else { task },
+            if a.skills.is_empty() { "none".to_string() } else { a.skills.join(", ") }
+        )
+    }
+
+    // ---------- runs ----------
+
+    fn start(&mut self, ctx: &egui::Context, now: f64, id: &str, mut s: Start) {
+        let Some(a) = self.agent(id).cloned() else { return };
+        let rt = self.rt.entry(id.to_string()).or_default();
+        if rt.busy {
+            return;
+        }
+        if rt.on_break && matches!(rt.phase, Phase::WalkOut | Phase::AtSpot | Phase::WalkBack) {
+            // cut the break short and head back to the desk
+            match rt.phase {
+                Phase::AtSpot => rt.t0 = now,
+                Phase::WalkOut => rt.t0 = now - (rt.walk - (now - rt.t0)).max(0.0),
+                _ => {}
+            }
+            rt.phase = Phase::WalkBack;
+            rt.pending = Some(s);
+            return;
+        }
+        if Self::is_manager(&a) && !s.chat && s.task.trim().is_empty() {
+            s.task = self.office_ref(&a.office).map(|o| o.project.clone()).unwrap_or_default();
+        }
+        self.next_run += 1;
+        let run = self.next_run;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let messages: Vec<(bool, String)> = if s.chat {
+            let mut h: Vec<&Msg> = a.chat.iter().rev().take(24).collect();
+            h.reverse();
+            while h.first().map(|m| !m.user).unwrap_or(false) {
+                h.remove(0);
+            }
+            h.iter().map(|m| (m.user, m.text.clone())).collect()
+        } else {
+            vec![(true, Self::task_msg(&s.task, &s.from))]
+        };
+        let key = self.key();
+        let demo = key.is_empty().then(|| {
+            if s.chat {
+                format!("(Demo reply) Hi, I'm {}. Add your Anthropic API key in Settings and I'll answer for real.", a.name)
+            } else {
+                self.demo_text(&a, &s.task)
+            }
+        });
+        let req = Req {
+            run,
+            key,
+            model: self.store.settings.model.trim().to_string(),
+            effort: self.store.settings.effort.clone(),
+            system: self.system_for(&a, s.chat),
+            messages,
+            web: a.web && !s.chat,
+            cancel: cancel.clone(),
+            demo,
+        };
+        api::spawn(req, self.tx.clone(), ctx.clone());
+        let place = match data::kind(&a.kind).spot {
+            Spot::Library => Some(Place::Library),
+            Spot::Whiteboard => Some(Place::Whiteboard),
+            Spot::Meeting => Some(Place::Meeting),
+            Spot::Desk => None,
+        };
+        let rt = self.rt.entry(id.to_string()).or_default();
+        *rt = Rt {
+            phase: if s.chat { Phase::Thinking } else { Phase::Reading },
+            t0: now,
+            run,
+            busy: true,
+            chat: s.chat,
+            cancel,
+            from: s.from.map(|f| f.name),
+            depth: s.depth,
+            ..Default::default()
+        };
+        if !s.chat {
+            rt.set_place(a.slot, place, ((a.slot % 4) as f32 - 1.5) * 14.0);
+        }
+    }
+
+    fn stop(&mut self, id: &str, now: f64) {
+        if let Some(rt) = self.rt.get_mut(id) {
+            rt.cancel.store(true, Ordering::Relaxed);
+            rt.busy = false;
+            rt.run = 0;
+            rt.err = "Stopped.".into();
+            rt.pending = None;
+            if matches!(rt.phase, Phase::WalkOut | Phase::AtSpot) {
+                rt.phase = Phase::WalkBack;
+                rt.t0 = now;
+                rt.on_break = true;
+            } else if rt.phase != Phase::WalkBack {
+                rt.phase = Phase::Idle;
+            }
+        }
+    }
+
+    fn tick(&mut self, ctx: &egui::Context, now: f64) {
+        while let Ok(ev) = self.rx.try_recv() {
+            match ev {
+                Ev::Text { run, text } => {
+                    if let Some(rt) = self.rt.values_mut().find(|r| r.run == run && r.busy) {
+                        rt.text = text;
+                    }
+                }
+                Ev::Done { run, result } => {
+                    if let Some(rt) = self.rt.values_mut().find(|r| r.run == run && r.busy) {
+                        rt.result = Some(result);
+                    }
+                }
+            }
+        }
+        let ids: Vec<String> = self.store.agents.iter().map(|a| a.id.clone()).collect();
+        let mut finish = vec![];
+        for id in &ids {
+            let Some(rt) = self.rt.get_mut(id) else { continue };
+            let el = now - rt.t0;
+            let go = |rt: &mut Rt, p: Phase| {
+                rt.phase = p;
+                rt.t0 = now;
+            };
+            match rt.phase {
+                Phase::Reading if el > 1.4 => {
+                    if rt.place.is_some() {
+                        go(rt, Phase::WalkOut)
+                    } else {
+                        go(rt, Phase::Thinking)
+                    }
+                }
+                Phase::WalkOut if el > rt.walk => go(rt, Phase::AtSpot),
+                Phase::AtSpot if el > rt.dwell => go(rt, Phase::WalkBack),
+                Phase::WalkBack if el > rt.walk => {
+                    rt.place = None;
+                    if rt.on_break || !rt.busy {
+                        rt.on_break = false;
+                        go(rt, Phase::Idle)
+                    } else {
+                        go(rt, Phase::Thinking)
+                    }
+                }
+                Phase::Thinking if rt.busy && !rt.text.is_empty() => go(rt, Phase::Typing),
+                Phase::Done if el > 3.2 => go(rt, Phase::Idle),
+                Phase::Stretch | Phase::Look if el > 2.4 => go(rt, Phase::Idle),
+                _ => {}
+            }
+            if rt.busy && rt.result.is_some() && matches!(rt.phase, Phase::Thinking | Phase::Typing) {
+                finish.push(id.clone());
+            }
+        }
+        for id in finish {
+            self.finish(&id, now);
+        }
+        // flights land
+        let mut landed = vec![];
+        self.flights.retain(|f| {
+            if now - f.t0 >= 1.5 {
+                landed.push((f.to_id.clone(), f.payload.clone(), f.task.clone(), f.depth));
+                false
+            } else {
+                true
+            }
+        });
+        for (to, payload, task, depth) in landed {
+            let task = task.unwrap_or_else(|| self.agent(&to).map(|a| a.task.clone()).unwrap_or_default());
+            let busy = self.rt.get(&to).map(|r| r.busy).unwrap_or(false);
+            let s = Start { task, from: Some(payload), depth, chat: false };
+            if busy {
+                self.rt.entry(to).or_default().pending = Some(s);
+            } else {
+                self.start(ctx, now, &to, s);
+            }
+        }
+        // queued starts
+        let ready: Vec<String> = self
+            .rt
+            .iter()
+            .filter(|(_, r)| r.pending.is_some() && !r.busy && matches!(r.phase, Phase::Idle | Phase::Done | Phase::Error | Phase::Stretch | Phase::Look))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for id in ready {
+            if let Some(s) = self.rt.get_mut(&id).and_then(|r| r.pending.take()) {
+                self.start(ctx, now, &id, s);
+            }
+        }
+        self.fidget(now);
+    }
+
+    /// Idle agents look around, stretch, or take a break in the recreation or rest area.
+    fn fidget(&mut self, now: f64) {
+        if now < self.next_fidget {
+            return;
+        }
+        let (r1, r2, r3, r4) = (self.rand(), self.rand(), self.rand(), self.rand());
+        self.next_fidget = now + 2.0 + r1 as f64 * 2.5;
+        let idle: Vec<(String, String, usize)> = self
+            .store
+            .agents
+            .iter()
+            .filter(|a| self.rt.get(&a.id).map(|r| !r.busy && r.phase == Phase::Idle && r.pending.is_none()).unwrap_or(true))
+            .filter(|a| !self.flights.iter().any(|f| f.to_id == a.id))
+            .map(|a| (a.id.clone(), a.office.clone(), a.slot))
+            .collect();
+        if idle.is_empty() {
+            return;
+        }
+        let (id, office, slot) = idle[(r2 * idle.len() as f32) as usize % idle.len()].clone();
+        let breaks: Vec<Place> = self
+            .store
+            .agents
+            .iter()
+            .filter(|a| a.office == office)
+            .filter_map(|a| self.rt.get(&a.id).filter(|r| r.on_break).and_then(|r| r.place))
+            .collect();
+        let free: Vec<Place> = scene::BREAKS.iter().copied().filter(|p| !breaks.contains(p)).collect();
+        let rt = self.rt.entry(id).or_default();
+        if r3 < 0.35 && breaks.len() < 2 && !free.is_empty() {
+            let p = free[(r4 * free.len() as f32) as usize % free.len()];
+            rt.on_break = true;
+            rt.set_place(slot, Some(p), 0.0);
+            rt.dwell = 4.0 + r1 as f64 * 4.0;
+            rt.phase = Phase::WalkOut;
+        } else {
+            rt.phase = if r3 < 0.7 { Phase::Look } else { Phase::Stretch };
+        }
+        rt.t0 = now;
+    }
+
+    fn finish(&mut self, id: &str, now: f64) {
+        let Some(rt) = self.rt.get_mut(id) else { return };
+        let Some(result) = rt.result.take() else { return };
+        rt.busy = false;
+        rt.t0 = now;
+        let chat = rt.chat;
+        let depth = rt.depth;
+        let o = match result {
+            Ok(o) => o,
+            Err(e) => {
+                rt.phase = Phase::Error;
+                rt.err = e;
+                return;
+            }
+        };
+        rt.phase = Phase::Done;
+        rt.finished = true;
+        rt.err.clear();
+        let text = o.text.clone();
+        let Some(a) = self.agent_mut(id) else { return };
+        if chat {
+            a.chat.push(Msg { user: false, text: o.text });
+            self.dirty = true;
+            return;
+        }
+        a.out = o.text;
+        a.out_at = Some(data::now_secs());
+        a.sources = o.sources;
+        a.demo = o.demo;
+        let a = a.clone();
+        self.dirty = true;
+        if depth >= 5 || text.trim().is_empty() {
+            return;
+        }
+        let col = scene::rgb(a.shirt);
+        if Self::is_manager(&a) {
+            let team: Vec<Agent> = self.reach(&a.office).into_iter().filter(|t| t.id != a.id && !Self::is_manager(t)).cloned().collect();
+            let names: Vec<String> = team.iter().map(|t| t.name.clone()).collect();
+            let (plan, assigned) = data::parse_assignments(&text, &names);
+            if !assigned.is_empty() {
+                let payload = From { name: a.name.clone(), role: a.role.clone(), text: plan, assign: true };
+                let mut n = 0.0;
+                for (name, work) in assigned {
+                    let Some(t) = team.iter().find(|t| t.name == name) else { continue };
+                    // someone fed by a teammate's hand-off waits for that work, with these instructions
+                    let fed = team.iter().any(|o| o.handoff.as_deref() == Some(t.id.as_str()));
+                    if let Some(x) = self.agent_mut(&t.id) {
+                        x.task = work.clone();
+                    }
+                    if !fed {
+                        self.flights.push(Flight {
+                            from_office: a.office.clone(),
+                            to_office: t.office.clone(),
+                            to_id: t.id.clone(),
+                            from_slot: a.slot,
+                            to_slot: t.slot,
+                            t0: now + 0.6 + n * 0.35,
+                            col,
+                            payload: payload.clone(),
+                            task: Some(work),
+                            depth: depth + 1,
+                        });
+                        n += 1.0;
+                    }
+                }
+                return;
+            }
+        }
+        if let Some(to) = a.handoff.clone().filter(|h| h != id) {
+            let reach: Vec<String> = self.reach(&a.office).iter().map(|x| x.id.clone()).collect();
+            if let Some(t) = self.agent(&to).filter(|t| reach.contains(&t.id)) {
+                let payload = From { name: a.name.clone(), role: a.role.clone(), text, assign: false };
+                self.flights.push(Flight { from_office: a.office.clone(), to_office: t.office.clone(), to_id: to.clone(), from_slot: a.slot, to_slot: t.slot, t0: now + 0.6, col, payload, task: None, depth: depth + 1 });
+            }
+        }
+    }
+
+    // ---------- scene ----------
+
+    fn actors(&self, now: f64) -> Vec<scene::Actor> {
+        let ease = |k: f64| {
+            let k = k.clamp(0.0, 1.0) as f32;
+            k * k * (3.0 - 2.0 * k)
+        };
+        self.crew(&self.office)
+            .into_iter()
+            .map(|a| {
+                let rt = self.rt.get(&a.id);
+                let (phase, el) = rt.map(|r| (r.phase, now - r.t0)).unwrap_or((Phase::Idle, 0.0));
+                let walk = rt.map(|r| r.walk).unwrap_or(1.0);
+                let route: &[(f32, f32)] = rt.map(|r| r.route.as_slice()).unwrap_or(&[]);
+                let away = match phase {
+                    Phase::WalkOut if !route.is_empty() => Some(scene::route_at(route, ease(el / walk))),
+                    Phase::AtSpot if !route.is_empty() => route.last().copied(),
+                    Phase::WalkBack if !route.is_empty() => Some(scene::route_at(route, 1.0 - ease(el / walk))),
+                    _ => None,
+                };
+                let place = rt.and_then(|r| r.place);
+                let on_break = rt.map(|r| r.on_break).unwrap_or(false);
+                let act = match phase {
+                    Phase::Reading => Act::Read,
+                    Phase::WalkOut | Phase::WalkBack => Act::Walk,
+                    Phase::AtSpot => match place {
+                        Some(Place::Coffee) => Act::Sip,
+                        Some(Place::PingPong) | Some(Place::Arcade) => Act::Play,
+                        Some(Place::Sofa) | Some(Place::Beanbag) => Act::Rest,
+                        Some(Place::Library) => Act::Research,
+                        _ => Act::Present,
+                    },
+                    Phase::Thinking => Act::Think,
+                    Phase::Typing => Act::Type,
+                    Phase::Done => Act::Done,
+                    Phase::Error => Act::Error,
+                    Phase::Stretch => Act::Stretch,
+                    Phase::Look => Act::Look,
+                    Phase::Idle => Act::Idle,
+                };
+                let words = rt.map(|r| r.text.split_whitespace().count()).unwrap_or(0);
+                let bubble = match (phase, rt) {
+                    (Phase::AtSpot, Some(_)) if on_break => place.map(|p| p.label().to_string()),
+                    (Phase::WalkBack, Some(r)) if on_break && r.pending.is_some() => Some("Back to work!".into()),
+                    (_, Some(r)) if r.busy => Some(match phase {
+                        Phase::Reading => "Reading the brief".into(),
+                        Phase::WalkOut => match place {
+                            Some(Place::Meeting) => "Off to the meeting room".into(),
+                            Some(Place::Library) => "Off to the library".into(),
+                            _ => "Off to the whiteboard".into(),
+                        },
+                        Phase::WalkBack => "Back to my desk".into(),
+                        Phase::AtSpot => place.map(|p| p.label().to_string()).unwrap_or_else(|| "Working".into()),
+                        Phase::Thinking => "Thinking...".into(),
+                        Phase::Typing if r.chat => format!("Replying · {words} words"),
+                        Phase::Typing => format!("Writing · {words} words"),
+                        _ => "Working".into(),
+                    }),
+                    (Phase::Error, Some(r)) if r.err != "Stopped." => Some("Needs attention".into()),
+                    _ => None,
+                };
+                scene::Actor {
+                    slot: a.slot,
+                    name: a.name.clone(),
+                    look: look(a),
+                    act,
+                    tt: el as f32,
+                    away,
+                    place,
+                    bubble,
+                    selected: self.sel.as_deref() == Some(a.id.as_str()),
+                    skill_cols: self.skill_cols(a),
+                    manager: Self::is_manager(a),
+                }
+            })
+            .collect()
+    }
+
+    fn scene_ui(&mut self, ui: &mut egui::Ui, now: f64) {
+        let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click());
+        let actors = self.actors(now);
+        let packets: Vec<scene::Packet> = self
+            .flights
+            .iter()
+            .filter(|f| now >= f.t0 && (f.from_office == self.office || f.to_office == self.office))
+            .map(|f| {
+                let from = if f.from_office == self.office { scene::End::Desk(f.from_slot) } else { scene::End::Door };
+                let to = if f.to_office == self.office { scene::End::Desk(f.to_slot) } else { scene::End::Door };
+                scene::Packet { from, to, k: ((now - f.t0) / 1.5).clamp(0.0, 1.0) as f32, col: f.col }
+            })
+            .collect();
+        let pre = scene::Map::fit(rect.shrink(10.0), scene::W, scene::H);
+        let pointer = ui.ctx().pointer_hover_pos();
+        let office = self.office.clone();
+        let occupied = |s: usize| self.store.agents.iter().any(|a| a.office == office && a.slot == s);
+        let drop_slot = if resp.dnd_hover_payload::<SkillDrag>().is_some() { pointer.and_then(|p| scene::slot_at(&pre, p)).filter(|s| occupied(*s)) } else { None };
+        let links: Vec<String> = self.linked(&office).iter().map(|o| o.name.clone()).collect();
+        let name = self.cur_office().name.clone();
+        let view = scene::OfficeView { name: &name, accent: self.accent(&office), links: &links, logo: self.logo.as_ref().map(|t| t.id()) };
+        let m = scene::draw(&ui.painter_at(rect), rect, now, &actors, &packets, drop_slot, &view);
+        if let Some(payload) = resp.dnd_release_payload::<SkillDrag>() {
+            if let Some(slot) = pointer.and_then(|p| scene::slot_at(&m, p)) {
+                if let Some(a) = self.store.agents.iter_mut().find(|a| a.office == office && a.slot == slot) {
+                    if !a.skills.contains(&payload.0) && a.skills.len() < 8 {
+                        a.skills.push(payload.0.clone());
+                        self.dirty = true;
+                    }
+                    self.sel = Some(a.id.clone());
+                }
+            }
+        }
+        let hover = pointer.filter(|p| rect.contains(*p)).and_then(|p| scene::slot_at(&m, p));
+        if hover.is_some() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if resp.clicked() {
+            if let Some(slot) = hover {
+                match self.store.agents.iter().find(|a| a.office == office && a.slot == slot) {
+                    Some(a) => {
+                        let id = a.id.clone();
+                        self.select(if self.sel.as_deref() == Some(&id) { None } else { Some(id) });
+                    }
+                    None => self.open_dialog(None, "researcher", Some(slot)),
+                }
+            }
+        }
+        if self.crew(&office).is_empty() {
+            let c = rect.center_bottom() - vec2(0.0, 30.0);
+            let g = ui.painter().layout_no_wrap("This office is empty. Click a desk or Hire agent to get started.".into(), scene::semi(15.0), INK);
+            let r = egui::Rect::from_center_size(c, g.size() + vec2(28.0, 14.0));
+            ui.painter().rect_filled(r, 18.0, Color32::WHITE);
+            ui.painter().rect_stroke(r, 18.0, Stroke::new(1.0, LINE), StrokeKind::Inside);
+            ui.painter().galley(r.center() - g.size() / 2.0, g, INK);
+        }
+    }
+
+    fn select(&mut self, id: Option<String>) {
+        if id != self.sel {
+            self.tab = Tab::Task;
+            self.chat_input.clear();
+        }
+        self.sel = id;
+    }
+
+    fn open_dialog(&mut self, editing: Option<String>, kind: &str, slot: Option<usize>) {
+        let draft = match editing.as_ref().and_then(|id| self.agent(id)) {
+            Some(a) => a.clone(),
+            None => {
+                if self.crew(&self.office).len() >= 8 {
+                    return;
+                }
+                let mut a = self.new_agent(kind);
+                a.slot = self.free_slot(&self.office, slot).unwrap_or(0);
+                a
+            }
+        };
+        self.dialog = Some(Dialog { editing, draft, search: String::new(), cat: None });
+    }
+
+    // ---------- status ----------
+
+    fn status(&self, id: &str) -> (String, Color32) {
+        match self.rt.get(id) {
+            Some(r) if r.busy => (
+                match r.phase {
+                    Phase::Reading => "Reading",
+                    Phase::WalkOut | Phase::WalkBack => "On the move",
+                    Phase::AtSpot if r.place == Some(Place::Meeting) => "Planning",
+                    Phase::AtSpot if r.place == Some(Place::Library) => "Researching",
+                    Phase::AtSpot => "Sketching",
+                    Phase::Thinking => "Thinking",
+                    Phase::Typing if r.chat => "Replying",
+                    Phase::Typing => "Writing",
+                    _ => "Working",
+                }
+                .into(),
+                AMBER,
+            ),
+            Some(r) if r.pending.is_some() => ("Up next".into(), AMBER),
+            Some(r) if r.phase == Phase::Error && r.err != "Stopped." => ("Needs attention".into(), RED),
+            Some(r) if r.err == "Stopped." => ("Stopped".into(), MUTED),
+            Some(r) if r.on_break => ("On a break".into(), TEAL),
+            Some(r) if r.finished => ("Done".into(), GREEN),
+            _ => ("Idle".into(), MUTED),
+        }
+    }
+
+    fn working_in(&self, office: &str) -> usize {
+        self.crew(office).iter().filter(|a| self.rt.get(&a.id).map(|r| r.busy).unwrap_or(false)).count()
+    }
+
+    // ---------- top bar ----------
+
+    fn top_bar(&mut self, ui: &mut egui::Ui, now: f64) {
+        ui.horizontal(|ui| {
+            if let Some(t) = &self.logo {
+                let (r, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
+                ui.painter().image(t.id(), r, egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+            }
+            ui.label(RichText::new("Agent Studio").font(scene::bold(19.0)).color(scene::BRAND));
+            ui.add_space(18.0);
+            // office tabs
+            let mut pick = None;
+            for o in &self.store.offices {
+                let on = o.id == self.office;
+                let n = self.crew(&o.id).len();
+                let w = self.working_in(&o.id);
+                let accent = scene::ACCENTS[o.color % scene::ACCENTS.len()];
+                let link = if o.links.is_empty() { "" } else { "↔ " };
+                let label = if w > 0 { format!("{link}{}  ·  {w} working", o.name) } else { format!("{link}{}  ·  {n}", o.name) };
+                let b = egui::Button::new(RichText::new(label).font(scene::semi(14.0)).color(if on { INK } else { MUTED }))
+                    .fill(if on { scene::light(accent, 0.86) } else { Color32::TRANSPARENT })
+                    .stroke(if on { Stroke::new(1.5, accent) } else { Stroke::new(1.0, LINE) })
+                    .corner_radius(18)
+                    .min_size(vec2(0.0, 34.0));
+                if ui.add(b).on_hover_text(if o.project.is_empty() { "No project set yet".to_string() } else { o.project.clone() }).clicked() {
+                    pick = Some(o.id.clone());
+                }
+            }
+            if let Some(p) = pick {
+                if p != self.office {
+                    self.office = p;
+                    self.select(None);
+                }
+            }
+            if self.store.offices.len() < data::MAX_OFFICES && ui.add(soft_btn("+ New office", PRIMARY)).on_hover_text("Open another office with its own crew and project").clicked() {
+                self.add_office();
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.add(soft_btn("Settings", MUTED)).clicked() {
+                    self.settings_open = true;
+                }
+                let n = self.crew(&self.office).len();
+                if n <= 4 && ui.add(soft_btn("Starter crew", PRIMARY)).on_hover_text("A manager, researcher, writer and editor, wired to work together").clicked() {
+                    self.starter_crew();
+                }
+                if ui.add_enabled(n < 8, primary_btn("+ Hire agent")).clicked() {
+                    self.open_dialog(None, "researcher", None);
+                }
+                if self.key().is_empty() {
+                    chip(ui, "Demo mode: add an API key in Settings", AMBER);
+                }
+                if let Some((a, t)) = &self.deleted {
+                    if now - *t < 10.0 {
+                        let name = a.name.clone();
+                        if ui.button(format!("Undo: bring back {name}")).clicked() {
+                            let mut a = a.clone();
+                            if self.office_ref(&a.office).is_none() {
+                                a.office = self.office.clone();
+                            }
+                            if let Some(s) = self.free_slot(&a.office, Some(a.slot)) {
+                                a.slot = s;
+                                self.office = a.office.clone();
+                                self.sel = Some(a.id.clone());
+                                self.store.agents.push(a);
+                                self.dirty = true;
+                            }
+                            self.deleted = None;
+                        }
+                    }
+                }
+                if let Some(e) = &self.save_err {
+                    ui.label(RichText::new(format!("Couldn't save: {e}")).color(RED).small());
+                }
+            });
+        });
+    }
+
+    // ---------- side panel ----------
+
+    fn side(&mut self, ui: &mut egui::Ui, now: f64) {
+        let office = self.office.clone();
+        let Some(id) = self.sel.clone().filter(|id| self.agent(id).map(|a| a.office == office).unwrap_or(false)) else {
+            self.sel = None;
+            self.crew_list(ui, now);
+            return;
+        };
+        self.detail(ui, &id, now);
+    }
+
+    fn office_card(&mut self, ui: &mut egui::Ui, now: f64) {
+        let oid = self.office.clone();
+        let accent = self.accent(&oid);
+        let crew_n = self.crew(&oid).len();
+        let manager = self.crew(&oid).into_iter().find(|a| Self::is_manager(a)).map(|a| (a.id.clone(), a.name.clone()));
+        let can_delete = self.store.offices.len() > 1;
+        let mut delete = false;
+        let mut kick = false;
+        let mut kick_all = false;
+        let mut toggles: Vec<(String, bool)> = vec![];
+        let mut jump: Option<(String, String)> = None;
+        let mine = self.office_ref(&oid).map(|o| o.links.clone()).unwrap_or_default();
+        let others: Vec<(String, String, bool)> = self.store.offices.iter().filter(|o| o.id != oid).map(|o| (o.id.clone(), o.name.clone(), mine.contains(&o.id))).collect();
+        // managers who would start if every connected office kicks off together
+        let group: Vec<String> = std::iter::once(oid.clone()).chain(mine.iter().cloned()).collect();
+        let managers: Vec<String> = group
+            .iter()
+            .filter(|g| self.office_ref(g).map(|o| !o.project.trim().is_empty()).unwrap_or(false))
+            .filter_map(|g| self.crew(g).into_iter().find(|a| Self::is_manager(a)).map(|a| a.id.clone()))
+            .filter(|id| !self.rt.get(id).map(|r| r.busy).unwrap_or(false))
+            .collect();
+        let mut feed: Vec<(String, String, String, String, u64)> = self
+            .store
+            .agents
+            .iter()
+            .filter(|a| mine.contains(&a.office) && a.out_at.is_some())
+            .map(|a| (a.id.clone(), a.office.clone(), a.name.clone(), self.office_name(&a.office), a.out_at.unwrap_or(0)))
+            .collect();
+        feed.sort_by(|a, b| b.4.cmp(&a.4));
+        feed.truncate(5);
+        Frame::new().fill(scene::light(accent, 0.92)).stroke(Stroke::new(1.0, scene::light(accent, 0.6))).corner_radius(12).inner_margin(Margin::same(14)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let Some(o) = self.store.offices.iter_mut().find(|o| o.id == oid) else { return };
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Office").small().color(MUTED));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if can_delete {
+                        let r = ui.add_enabled(crew_n == 0, egui::Button::new(RichText::new("Close office").small().color(RED)).frame(false));
+                        if r.on_disabled_hover_text("Let this office's agents go first").clicked() {
+                            delete = true;
+                        }
+                    }
+                });
+            });
+            if ui.add(TextEdit::singleline(&mut o.name).font(scene::bold(18.0)).char_limit(28).frame(Frame::NONE).desired_width(f32::INFINITY)).changed() {
+                self.dirty = true;
+            }
+            ui.add_space(4.0);
+            ui.label(RichText::new("Project").small().color(MUTED));
+            if ui.add(TextEdit::multiline(&mut o.project).desired_rows(2).desired_width(f32::INFINITY).hint_text("What is this office working on? Every agent here sees it.")).changed() {
+                self.dirty = true;
+            }
+            ui.add_space(6.0);
+            match &manager {
+                Some((mid, mname)) => {
+                    let busy = self.rt.get(mid).map(|r| r.busy).unwrap_or(false);
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(!busy && !o.project.trim().is_empty(), primary_btn(&format!("Kick off with {mname}"))).on_hover_text("The manager plans the project in the meeting room and hands each teammate their part").clicked() {
+                            kick = true;
+                        }
+                        if busy {
+                            ui.label(RichText::new(format!("{mname} is planning...")).small().color(AMBER));
+                        }
+                    });
+                }
+                None => {
+                    ui.label(RichText::new("Hire a Manager to split this project across the team. Without one, start agents one at a time.").small().color(MUTED));
+                }
+            }
+            if !others.is_empty() {
+                ui.add_space(8.0);
+                ui.separator();
+                ui.label(RichText::new("Connected offices").font(scene::semi(13.5)));
+                ui.label(RichText::new("Connect offices working on different parts of the same project. They see each other's work, can hand off to each other, and managers can assign across them.").small().color(MUTED));
+                ui.horizontal_wrapped(|ui| {
+                    for (id, name, on) in &others {
+                        let mut v = *on;
+                        if ui.checkbox(&mut v, name.as_str()).changed() {
+                            toggles.push((id.clone(), v));
+                        }
+                    }
+                });
+                if !mine.is_empty() {
+                    let n = managers.len();
+                    let r = ui.add_enabled(n > 1, soft_btn(&format!("Kick off all connected offices ({n} manager{})", if n == 1 { "" } else { "s" }), PRIMARY));
+                    if r.on_disabled_hover_text("Needs a manager and a project in at least two connected offices").on_hover_text("Every connected office's manager plans their part at the same time").clicked() {
+                        kick_all = true;
+                    }
+                    if !feed.is_empty() {
+                        ui.label(RichText::new("Latest from connected offices").small().color(MUTED));
+                        for (aid, ooid, name, oname, at) in &feed {
+                            let r = ui.add(egui::Button::new(RichText::new(format!("{name} · {oname} · {}", data::ago(*at))).small().color(PRIMARY)).frame(false));
+                            if r.on_hover_text("Open their work").clicked() {
+                                jump = Some((ooid.clone(), aid.clone()));
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        for (id, on) in toggles {
+            self.set_link(&oid, &id, on);
+        }
+        if kick_all {
+            let ctx = ui.ctx().clone();
+            for mid in managers {
+                self.start(&ctx, now, &mid, Start { task: String::new(), from: None, depth: 0, chat: false });
+            }
+        }
+        if let Some((o, a)) = jump {
+            self.office = o;
+            self.select(Some(a));
+        }
+        if kick {
+            if let Some((mid, _)) = manager {
+                let ctx = ui.ctx().clone();
+                self.start(&ctx, now, &mid, Start { task: String::new(), from: None, depth: 0, chat: false });
+            }
+        }
+        if delete {
+            self.store.offices.retain(|o| o.id != oid);
+            for o in self.store.offices.iter_mut() {
+                o.links.retain(|l| *l != oid);
+            }
+            self.office = self.store.offices[0].id.clone();
+            self.dirty = true;
+        }
+    }
+
+    fn crew_list(&mut self, ui: &mut egui::Ui, now: f64) {
+        ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            self.office_card(ui, now);
+            ui.add_space(12.0);
+            let crew: Vec<Agent> = self.crew(&self.office).into_iter().cloned().collect();
+            if crew.is_empty() {
+                heading(ui, "No one here yet");
+                ui.label(RichText::new("Hire agents to fill the desks. Give each a role, instructions, a look and skills from the Arcane Index, then watch them work, meet and take breaks.").color(MUTED));
+            } else {
+                heading(ui, "Team");
+                ui.label(RichText::new("Pick an agent, or click their desk, to give them a task. Drag a skill onto a desk to load it.").small().color(MUTED));
+            }
+            ui.add_space(6.0);
+            let mut pick = None;
+            for a in &crew {
+                let (st, col) = self.status(&a.id);
+                let r = card(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let (rect, _) = ui.allocate_exact_size(vec2(44.0, 44.0), Sense::hover());
+                        scene::avatar(ui.painter(), rect, look(a), Self::is_manager(a), now);
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new(&a.name).font(scene::semi(15.5)).color(INK));
+                            let mut sub = a.role.clone();
+                            if Self::is_manager(a) {
+                                sub.push_str("  →  whole team");
+                            } else if let Some(h) = a.handoff.as_ref().and_then(|h| self.agent(h)) {
+                                if h.office != a.office {
+                                    sub.push_str(&format!("  →  {} ({})", h.name, self.office_name(&h.office)));
+                                } else {
+                                    sub.push_str(&format!("  →  {}", h.name));
+                                }
+                            }
+                            ui.label(RichText::new(sub).small().color(MUTED));
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| chip(ui, &st, col));
+                    });
+                });
+                if r.clicked() {
+                    pick = Some(a.id.clone());
+                }
+            }
+            if let Some(p) = pick {
+                self.select(Some(p));
+            }
+            if crew.len() < 8 {
+                ui.add_space(12.0);
+                heading(ui, "Quick hire");
+                let mut chosen = None;
+                ui.horizontal_wrapped(|ui| {
+                    for k in data::KINDS.iter().filter(|k| k.key != "custom") {
+                        if ui.add(soft_btn(k.role, PRIMARY)).on_hover_text(k.ins).clicked() {
+                            chosen = Some(k.key);
+                        }
+                    }
+                });
+                if let Some(k) = chosen {
+                    self.open_dialog(None, k, None);
+                }
+            }
+            ui.add_space(12.0);
+            ui.label(RichText::new(&self.skills_note).small().color(MUTED));
+        });
+    }
+
+    fn detail(&mut self, ui: &mut egui::Ui, id: &str, now: f64) {
+        let a = self.agent(id).unwrap().clone();
+        let (st, col) = self.status(id);
+        let busy = self.rt.get(id).map(|r| r.busy).unwrap_or(false);
+        let is_chat_run = self.rt.get(id).map(|r| r.chat).unwrap_or(false);
+        if ui.add(egui::Button::new(RichText::new("←  Team").color(MUTED)).frame(false)).clicked() {
+            self.select(None);
+        }
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let (rect, _) = ui.allocate_exact_size(vec2(56.0, 56.0), Sense::hover());
+            scene::avatar(ui.painter(), rect, look(&a), Self::is_manager(&a), now);
+            ui.vertical(|ui| {
+                ui.label(RichText::new(&a.name).font(scene::bold(20.0)).color(INK));
+                ui.label(RichText::new(&a.role).color(MUTED));
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| chip(ui, &st, col));
+        });
+        ui.label(RichText::new(&a.ins).small().color(MUTED));
+        ui.add_space(4.0);
+        let mut remove = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Skills").font(scene::semi(13.0)).color(INK));
+            if a.skills.is_empty() {
+                ui.label(RichText::new("None loaded. Edit the agent or drag a skill onto the desk.").small().color(MUTED));
+            }
+            for s in &a.skills {
+                let cat = self.skill(s).map(|k| k.cat.clone()).unwrap_or_default();
+                if skill_chip(ui, s, scene::cat_color(&cat)).clicked() {
+                    remove = Some(s.clone());
+                }
+            }
+        });
+        if let Some(s) = remove {
+            if let Some(x) = self.agent_mut(id) {
+                x.skills.retain(|k| *k != s);
+                self.dirty = true;
+            }
+        }
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            for (t, label) in [(Tab::Task, "Task"), (Tab::Chat, "Chat")] {
+                let on = self.tab == t;
+                let r = ui.add(egui::Button::new(RichText::new(label).font(scene::semi(14.5)).color(if on { INK } else { MUTED })).frame(false).min_size(vec2(64.0, 32.0)));
+                if on {
+                    ui.painter().line_segment([r.rect.left_bottom(), r.rect.right_bottom()], Stroke::new(2.5, PRIMARY));
+                }
+                if r.clicked() {
+                    self.tab = t;
+                }
+            }
+        });
+        ui.separator();
+        let bottom_h = 52.0;
+        let h = (ui.available_height() - bottom_h).max(200.0);
+        ui.allocate_ui(vec2(ui.available_width(), h), |ui| match self.tab {
+            Tab::Task => self.task_tab(ui, id, &a, busy && !is_chat_run, busy, now),
+            Tab::Chat => self.chat_tab(ui, id, &a, busy, is_chat_run, now),
+        });
+        ui.separator();
+        ui.horizontal(|ui| {
+            if ui.button("Edit agent and skills").clicked() {
+                self.open_dialog(Some(id.to_string()), &a.kind, None);
+            }
+            if ui.add(egui::Button::new(RichText::new("Let go").color(RED))).clicked() {
+                self.stop(id, now);
+                self.store.agents.retain(|x| x.id != id);
+                for x in self.store.agents.iter_mut() {
+                    if x.handoff.as_deref() == Some(id) {
+                        x.handoff = None;
+                    }
+                }
+                self.rt.remove(id);
+                self.flights.retain(|f| f.to_id != id);
+                self.deleted = Some((a.clone(), now));
+                self.sel = None;
+                self.dirty = true;
+            }
+        });
+    }
+
+    fn task_tab(&mut self, ui: &mut egui::Ui, id: &str, a: &Agent, running: bool, busy: bool, now: f64) {
+        let manager = Self::is_manager(a);
+        ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            ui.label(RichText::new("Task").font(scene::semi(14.0)));
+            let mut task = a.task.clone();
+            let hint = if manager { "Leave empty to plan the office project".to_string() } else { format!("What should {} work on?", a.name) };
+            let r = ui.add(TextEdit::multiline(&mut task).desired_rows(3).desired_width(f32::INFINITY).hint_text(hint));
+            if r.changed() {
+                if let Some(x) = self.agent_mut(id) {
+                    x.task = task.clone();
+                }
+                self.dirty = true;
+            }
+            ui.add_space(4.0);
+            if manager {
+                ui.label(RichText::new("Plans in the meeting room, then hands each teammate their part. Their tasks are filled in from the plan.").small().color(MUTED));
+            } else {
+                ui.horizontal(|ui| {
+                    ui.label("When done, pass the result to");
+                    let cur = a.handoff.as_ref().and_then(|h| self.agent(h)).map(|h| if h.office != a.office { format!("{} ({})", h.name, self.office_name(&h.office)) } else { h.name.clone() }).unwrap_or_else(|| "No one".into());
+                    let mut pick: Option<Option<String>> = None;
+                    egui::ComboBox::from_id_salt("handoff").selected_text(cur).show_ui(ui, |ui| {
+                        if ui.selectable_label(a.handoff.is_none(), "No one").clicked() {
+                            pick = Some(None);
+                        }
+                        for o in self.reach(&a.office).into_iter().filter(|o| o.id != id && !Self::is_manager(o)) {
+                            let wh = if o.office != a.office { format!("  ({})", self.office_name(&o.office)) } else { String::new() };
+                            if ui.selectable_label(a.handoff.as_deref() == Some(&o.id), format!("{} · {}{wh}", o.name, o.role)).clicked() {
+                                pick = Some(Some(o.id.clone()));
+                            }
+                        }
+                    });
+                    if let Some(p) = pick {
+                        if let Some(x) = self.agent_mut(id) {
+                            x.handoff = p;
+                        }
+                        self.dirty = true;
+                    }
+                });
+            }
+            let mut web = a.web;
+            if ui.checkbox(&mut web, "Search the web for current facts").changed() {
+                if let Some(x) = self.agent_mut(id) {
+                    x.web = web;
+                }
+                self.dirty = true;
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let label = if a.out.is_empty() { if manager { "Plan and delegate" } else { "Start work" } } else { "Run again" };
+                if ui.add_enabled(!busy, primary_btn(label)).clicked() {
+                    let ctx = ui.ctx().clone();
+                    self.start(&ctx, now, id, Start { task: task.clone(), from: None, depth: 0, chat: false });
+                }
+                if ui.add_enabled(running, egui::Button::new("Stop")).clicked() {
+                    self.stop(id, now);
+                }
+                if let Some(f) = self.rt.get(id).filter(|r| r.busy).and_then(|r| r.from.clone()) {
+                    ui.label(RichText::new(format!("Picked up work from {f}")).small().color(PRIMARY));
+                }
+            });
+            ui.add_space(8.0);
+            self.steps(ui, id, a);
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(if manager { "Plan" } else { "Result" }).font(scene::semi(14.0)));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("Copy").clicked() {
+                        let t = self.result_text(id, a);
+                        ui.ctx().copy_text(t);
+                    }
+                });
+            });
+            let text = self.result_text(id, a);
+            let empty = a.out.is_empty() && !running && self.rt.get(id).map(|r| r.err.is_empty()).unwrap_or(true);
+            Frame::new().fill(CARD).corner_radius(10).inner_margin(Margin::same(12)).stroke(Stroke::new(1.0, LINE)).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.set_min_height(120.0);
+                if empty {
+                    ui.label(RichText::new(format!("No results yet. Give {} a task and press {}.", a.name, if manager { "Plan and delegate" } else { "Start work" })).color(MUTED));
+                } else {
+                    let mut t = text.as_str();
+                    ui.add(TextEdit::multiline(&mut t).desired_width(f32::INFINITY).frame(Frame::NONE));
+                }
+            });
+            if !running && !a.sources.is_empty() {
+                ui.label(RichText::new("Sources").font(scene::semi(14.0)));
+                for (u, t) in &a.sources {
+                    ui.hyperlink_to(t, u);
+                }
+            }
+            if !running {
+                if let Some(t) = a.out_at {
+                    ui.label(RichText::new(format!("Finished {}{}", data::ago(t), if a.demo { " · demo run" } else { "" })).small().color(MUTED));
+                }
+            }
+        });
+    }
+
+    fn result_text(&self, id: &str, a: &Agent) -> String {
+        match self.rt.get(id) {
+            Some(r) if r.busy && !r.chat => {
+                if r.text.is_empty() {
+                    format!("{} is {}...", a.name, if r.phase == Phase::Thinking { "thinking" } else { "getting started" })
+                } else {
+                    r.text.clone()
+                }
+            }
+            Some(r) if !r.err.is_empty() && !r.chat => format!("{}{}", r.err, if a.out.is_empty() { String::new() } else { format!("\n\nLast result:\n{}", a.out) }),
+            _ => a.out.clone(),
+        }
+    }
+
+    fn steps(&self, ui: &mut egui::Ui, id: &str, a: &Agent) {
+        let spot = data::kind(&a.kind).spot;
+        let mut st: Vec<(&str, &str)> = vec![("read", "Read brief")];
+        match spot {
+            Spot::Library => st.push(("spot", "Library")),
+            Spot::Whiteboard => st.push(("spot", "Whiteboard")),
+            Spot::Meeting => st.push(("spot", "Meeting")),
+            Spot::Desk => {}
+        }
+        st.extend([("think", "Think"), ("write", "Write"), ("done", "Done")]);
+        let rt = self.rt.get(id).filter(|r| !r.chat);
+        let cur = match rt {
+            Some(r) if r.busy => match r.phase {
+                Phase::Reading => "read",
+                Phase::WalkOut | Phase::AtSpot | Phase::WalkBack => "spot",
+                Phase::Thinking => "think",
+                _ => "write",
+            },
+            Some(r) if r.finished => "done",
+            None if !a.out.is_empty() => "done",
+            _ => "",
+        };
+        let ci = st.iter().position(|s| s.0 == cur);
+        let w = (ui.available_width() - 4.0 * (st.len() as f32 - 1.0)) / st.len() as f32;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for (i, (_, label)) in st.iter().enumerate() {
+                let (rect, _) = ui.allocate_exact_size(vec2(w, 30.0), Sense::hover());
+                let (c, tc) = match ci {
+                    Some(c) if c == i && cur != "done" => (GOLD, INK),
+                    Some(c) if i <= c => (PRIMARY, INK),
+                    _ => (LINE, MUTED),
+                };
+                ui.painter().rect_filled(egui::Rect::from_min_size(rect.min, vec2(w, 4.0)), 2.0, c);
+                ui.painter().text(rect.left_top() + vec2(2.0, 9.0), Align2::LEFT_TOP, *label, FontId::proportional(12.5), tc);
+            }
+        });
+    }
+
+    fn chat_tab(&mut self, ui: &mut egui::Ui, id: &str, a: &Agent, busy: bool, chat_run: bool, now: f64) {
+        let input_h = 92.0;
+        let h = (ui.available_height() - input_h).max(120.0);
+        ScrollArea::vertical().max_height(h).auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
+            if a.chat.is_empty() {
+                ui.label(RichText::new(format!(
+                    "Say hi to {}. They know their role, their office's project, their skills{}, so you can ask about their work, give feedback or brainstorm.",
+                    a.name,
+                    if a.out.is_empty() { "" } else { " and their last result" }
+                )).color(MUTED));
+            }
+            let maxw = ui.available_width() * 0.85;
+            for m in &a.chat {
+                bubble(ui, &m.text, m.user, maxw);
+            }
+            if let Some(r) = self.rt.get(id).filter(|r| r.busy && r.chat) {
+                let t = if r.text.is_empty() { format!("{} is thinking...", a.name) } else { r.text.clone() };
+                bubble(ui, &t, false, maxw);
+            }
+            if let Some(r) = self.rt.get(id).filter(|r| !r.busy && r.chat && !r.err.is_empty() && r.err != "Stopped.") {
+                ui.label(RichText::new(&r.err).color(RED));
+            }
+        });
+        ui.add_space(6.0);
+        let mut send = false;
+        ui.horizontal(|ui| {
+            let r = ui.add_sized(
+                vec2(ui.available_width() - 80.0, 56.0),
+                TextEdit::multiline(&mut self.chat_input).hint_text(format!("Message {}...", a.name)).return_key(KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter)),
+            );
+            if r.has_focus() && ui.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.shift) {
+                send = true;
+            }
+            if ui.add_enabled(!busy, primary_btn("Send")).clicked() {
+                send = true;
+            }
+        });
+        ui.horizontal(|ui| {
+            if busy && !chat_run {
+                ui.label(RichText::new(format!("{} is busy with a task. Chat once they finish.", a.name)).small().color(AMBER));
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.add_enabled(!busy && !a.chat.is_empty(), egui::Button::new("Clear chat")).clicked() {
+                    if let Some(x) = self.agent_mut(id) {
+                        x.chat.clear();
+                    }
+                    self.dirty = true;
+                }
+            });
+        });
+        let text = self.chat_input.trim().to_string();
+        if send && !busy && !text.is_empty() {
+            self.chat_input.clear();
+            if let Some(x) = self.agent_mut(id) {
+                x.chat.push(Msg { user: true, text });
+                if x.chat.len() > 80 {
+                    let n = x.chat.len() - 80;
+                    x.chat.drain(0..n);
+                }
+            }
+            self.dirty = true;
+            let ctx = ui.ctx().clone();
+            self.start(&ctx, now, id, Start { task: String::new(), from: None, depth: 0, chat: true });
+        }
+    }
+
+    // ---------- hire / edit dialog ----------
+
+    fn dialog_ui(&mut self, ctx: &egui::Context, now: f64) {
+        let Some(mut d) = self.dialog.take() else { return };
+        let mut close = false;
+        let mut save = false;
+        let screen = ctx.content_rect();
+        let width = (screen.width() - 60.0).min(980.0);
+        let modal = egui::Modal::new(Id::new("hire")).show(ctx, |ui| {
+            ui.set_width(width);
+            let t = if d.editing.is_some() { format!("Edit {}", d.draft.name) } else { format!("Hire an agent for {}", self.cur_office().name) };
+            ui.label(RichText::new(t).font(scene::bold(20.0)).color(INK));
+            ui.add_space(6.0);
+            ui.horizontal_top(|ui| {
+                // left: identity and look
+                ui.allocate_ui(vec2(300.0, 560.0), |ui| {
+                    ui.vertical(|ui| {
+                        let (rect, _) = ui.allocate_exact_size(vec2(300.0, 190.0), Sense::hover());
+                        let cols = self.skill_cols(&d.draft);
+                        scene::preview(ui.painter(), rect, look(&d.draft), &d.draft.name, cols, d.draft.kind == "manager", now);
+                        ui.label("Name");
+                        ui.add(TextEdit::singleline(&mut d.draft.name).char_limit(24).desired_width(300.0));
+                        ui.label("Role");
+                        let mut kind = d.draft.kind.clone();
+                        egui::ComboBox::from_id_salt("kind").width(300.0).selected_text(data::kind(&kind).role).show_ui(ui, |ui| {
+                            for k in data::KINDS {
+                                ui.selectable_value(&mut kind, k.key.to_string(), k.role);
+                            }
+                        });
+                        if kind != d.draft.kind {
+                            let old = data::kind(&d.draft.kind);
+                            let new = data::kind(&kind);
+                            if d.draft.ins.trim().is_empty() || d.draft.ins == old.ins {
+                                d.draft.ins = new.ins.into();
+                            }
+                            let olds: Vec<String> = old.skills.iter().map(|s| s.to_string()).collect();
+                            if d.draft.skills.is_empty() || d.draft.skills == olds {
+                                d.draft.skills = new.skills.iter().filter(|s| self.skill(s).is_some()).map(|s| s.to_string()).collect();
+                            }
+                            d.draft.role = new.role.into();
+                            d.draft.web = new.web;
+                            d.draft.kind = kind;
+                        }
+                        ui.label("Instructions");
+                        ui.add(TextEdit::multiline(&mut d.draft.ins).desired_rows(3).desired_width(300.0));
+                        ui.label("Top");
+                        ui.horizontal_wrapped(|ui| {
+                            for c in data::SHIRTS {
+                                if swatch(ui, c, d.draft.shirt == c) {
+                                    d.draft.shirt = c;
+                                }
+                            }
+                        });
+                        ui.label("Skin");
+                        ui.horizontal(|ui| {
+                            for c in data::SKINS {
+                                if swatch(ui, c, d.draft.skin == c) {
+                                    d.draft.skin = c;
+                                }
+                            }
+                        });
+                        ui.label("Hair");
+                        ui.horizontal(|ui| {
+                            egui::ComboBox::from_id_salt("hair").width(100.0).selected_text(data::HAIRS[d.draft.hair as usize % 6]).show_ui(ui, |ui| {
+                                for (i, h) in data::HAIRS.iter().enumerate() {
+                                    ui.selectable_value(&mut d.draft.hair, i as u8, *h);
+                                }
+                            });
+                            for c in data::HAIRC {
+                                if swatch(ui, c, d.draft.hair_c == c) {
+                                    d.draft.hair_c = c;
+                                }
+                            }
+                        });
+                        ui.checkbox(&mut d.draft.visor, "Glasses");
+                    });
+                });
+                ui.add_space(16.0);
+                // right: skills
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Arcane Index").font(scene::bold(16.0)).color(scene::BRAND));
+                        ui.label(RichText::new(format!("{} skills · drag into the loadout, or double-click", self.skills.len())).small().color(MUTED));
+                    });
+                    ui.add(TextEdit::singleline(&mut d.search).hint_text("Search skills").desired_width(f32::INFINITY));
+                    let mut cats: Vec<String> = vec![];
+                    for s in &self.skills {
+                        if !cats.contains(&s.cat) {
+                            cats.push(s.cat.clone());
+                        }
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.selectable_label(d.cat.is_none(), "All").clicked() {
+                            d.cat = None;
+                        }
+                        for c in &cats {
+                            let on = d.cat.as_deref() == Some(c.as_str());
+                            if ui.selectable_label(on, RichText::new(c).color(scene::cat_color(c))).clicked() {
+                                d.cat = if on { None } else { Some(c.clone()) };
+                            }
+                        }
+                    });
+                    ui.add_space(4.0);
+                    let q = d.search.to_lowercase();
+                    let mut add: Option<String> = None;
+                    ScrollArea::vertical().id_salt("lib").max_height(330.0).auto_shrink([false, false]).show(ui, |ui| {
+                        for s in self.skills.iter().filter(|s| {
+                            d.cat.as_ref().map(|c| *c == s.cat).unwrap_or(true)
+                                && (q.is_empty() || s.name.to_lowercase().contains(&q) || s.desc.to_lowercase().contains(&q))
+                        }) {
+                            let loaded = d.draft.skills.contains(&s.id);
+                            let col = scene::cat_color(&s.cat);
+                            let r = ui.dnd_drag_source(Id::new(("skill", &s.id)), SkillDrag(s.id.clone()), |ui| {
+                                Frame::new()
+                                    .fill(if loaded { CARD } else { Color32::WHITE })
+                                    .stroke(Stroke::new(1.0, if loaded { LINE } else { scene::light(col, 0.55) }))
+                                    .corner_radius(8)
+                                    .inner_margin(Margin::symmetric(10, 6))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.horizontal(|ui| {
+                                            let (dot, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
+                                            ui.painter().circle_filled(dot.center(), 4.0, col);
+                                            ui.label(RichText::new(&s.name).font(scene::semi(14.0)).color(if loaded { MUTED } else { INK }));
+                                            ui.label(RichText::new(&s.cat).small().color(col));
+                                            if s.body.is_some() {
+                                                ui.label(RichText::new("full text").small().color(GREEN));
+                                            }
+                                            if loaded {
+                                                ui.label(RichText::new("loaded").small().color(MUTED));
+                                            }
+                                        });
+                                        let short: String = s.desc.chars().take(110).collect();
+                                        ui.label(RichText::new(if s.desc.chars().count() > 110 { format!("{short}...") } else { short }).small().color(MUTED));
+                                    });
+                            });
+                            let resp = r.response.on_hover_text(&s.desc);
+                            if resp.double_clicked() {
+                                add = Some(s.id.clone());
+                            }
+                        }
+                    });
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Loadout").font(scene::bold(14.0)).color(PRIMARY));
+                        ui.label(RichText::new(format!("{}/8 · click a chip to remove", d.draft.skills.len())).small().color(MUTED));
+                    });
+                    let mut remove = None;
+                    let (_, dropped) = ui.dnd_drop_zone::<SkillDrag, ()>(
+                        Frame::new().fill(scene::light(PRIMARY, 0.94)).stroke(Stroke::new(1.5, scene::light(PRIMARY, 0.45))).corner_radius(10).inner_margin(Margin::same(10)),
+                        |ui| {
+                            ui.set_min_size(vec2(ui.available_width(), 64.0));
+                            if d.draft.skills.is_empty() {
+                                ui.label(RichText::new("Drag skills here. Each one is added to the agent's instructions.").color(MUTED));
+                            }
+                            ui.horizontal_wrapped(|ui| {
+                                for s in &d.draft.skills {
+                                    let cat = self.skill(s).map(|k| k.cat.clone()).unwrap_or_default();
+                                    if skill_chip(ui, s, scene::cat_color(&cat)).clicked() {
+                                        remove = Some(s.clone());
+                                    }
+                                }
+                            });
+                        },
+                    );
+                    if let Some(p) = dropped {
+                        add = Some(p.0.clone());
+                    }
+                    if let Some(s) = add {
+                        if !d.draft.skills.contains(&s) && d.draft.skills.len() < 8 {
+                            d.draft.skills.push(s);
+                        }
+                    }
+                    if let Some(s) = remove {
+                        d.draft.skills.retain(|k| *k != s);
+                    }
+                    ui.label(RichText::new(&self.skills_note).small().color(MUTED));
+                    ui.checkbox(&mut d.draft.web, "Search the web for current facts");
+                });
+            });
+            ui.add_space(10.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let label = if d.editing.is_some() { "Save" } else { "Hire" };
+                if ui.add_enabled(!d.draft.name.trim().is_empty(), primary_btn(label)).clicked() {
+                    save = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    close = true;
+                }
+            });
+        });
+        if modal.should_close() {
+            close = true;
+        }
+        if save {
+            d.draft.name = d.draft.name.trim().to_string();
+            match &d.editing {
+                Some(id) => {
+                    if let Some(a) = self.agent_mut(id) {
+                        let (slot, office, chat, out) = (a.slot, a.office.clone(), a.chat.clone(), a.out.clone());
+                        *a = d.draft.clone();
+                        a.slot = slot;
+                        a.office = office;
+                        a.chat = chat;
+                        a.out = out;
+                    }
+                    if d.draft.kind == "manager" {
+                        // managers delegate instead of handing off, and are never a hand-off target
+                        let id = id.clone();
+                        if let Some(a) = self.agent_mut(&id) {
+                            a.handoff = None;
+                        }
+                        for x in self.store.agents.iter_mut() {
+                            if x.handoff.as_deref() == Some(id.as_str()) {
+                                x.handoff = None;
+                            }
+                        }
+                    }
+                }
+                None => {
+                    let office = self.office.clone();
+                    if let Some(s) = self.free_slot(&office, Some(d.draft.slot)) {
+                        d.draft.slot = s;
+                        d.draft.office = office;
+                        d.draft.created = data::now_secs();
+                        self.sel = Some(d.draft.id.clone());
+                        self.tab = Tab::Task;
+                        self.store.agents.push(d.draft.clone());
+                    }
+                }
+            }
+            self.dirty = true;
+        } else if !close {
+            self.dialog = Some(d);
+        }
+    }
+
+    fn settings_ui(&mut self, ctx: &egui::Context) {
+        let mut open = self.settings_open;
+        let mut reload = false;
+        egui::Window::new(RichText::new("Settings").font(scene::bold(17.0)).color(INK))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(520.0)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                let s = &mut self.store.settings;
+                ui.label(RichText::new("Anthropic API key").font(scene::semi(14.0)));
+                if ui.add(TextEdit::singleline(&mut s.api_key).password(true).desired_width(480.0).hint_text("sk-ant-...")).changed() {
+                    self.dirty = true;
+                }
+                ui.label(RichText::new(format!(
+                    "Create one at console.anthropic.com. It is saved in plain text in {}. Leave it empty to use the ANTHROPIC_API_KEY environment variable{}.",
+                    data::data_path().display(),
+                    if std::env::var("ANTHROPIC_API_KEY").map(|k| !k.is_empty()).unwrap_or(false) { " (found)" } else { " (not set)" }
+                )).small().color(MUTED));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label("Model");
+                    egui::ComboBox::from_id_salt("model").width(220.0).selected_text(s.model.clone()).show_ui(ui, |ui| {
+                        for m in ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"] {
+                            if ui.selectable_value(&mut s.model, m.to_string(), m).changed() {
+                                self.dirty = true;
+                            }
+                        }
+                    });
+                    ui.label("Effort");
+                    egui::ComboBox::from_id_salt("effort").selected_text(s.effort.clone()).show_ui(ui, |ui| {
+                        for e in ["low", "medium", "high", "xhigh", "max"] {
+                            if ui.selectable_value(&mut s.effort, e.to_string(), e).changed() {
+                                self.dirty = true;
+                            }
+                        }
+                    });
+                });
+                ui.label(RichText::new("Higher effort thinks longer and costs more. Medium suits most tasks.").small().color(MUTED));
+                ui.add_space(8.0);
+                ui.label(RichText::new("Arcane-Index skills folder").font(scene::semi(14.0)));
+                ui.horizontal(|ui| {
+                    if ui.add(TextEdit::singleline(&mut s.skills_dir).desired_width(330.0).hint_text("C:\\Users\\you\\Arcane-Index\\skills")).changed() {
+                        self.dirty = true;
+                    }
+                    if ui.button("Load").clicked() {
+                        reload = true;
+                    }
+                    if ui.button("Find it").clicked() {
+                        if let Some(dir) = data::guess_dir() {
+                            s.skills_dir = dir;
+                            reload = true;
+                        }
+                    }
+                });
+                ui.label(RichText::new(&self.skills_note).small().color(MUTED));
+            });
+        if reload {
+            self.reload_skills();
+            self.dirty = true;
+        }
+        self.settings_open = open;
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        let now = ctx.input(|i| i.time);
+        self.tick(&ctx, now);
+        egui::Panel::top("top")
+            .frame(Frame::new().fill(PANEL).inner_margin(Margin::symmetric(16, 10)).stroke(Stroke::new(1.0, LINE)))
+            .show(ui, |ui| self.top_bar(ui, now));
+        egui::Panel::right("side")
+            .default_size(420.0)
+            .size_range(340.0..=620.0)
+            .resizable(true)
+            .frame(Frame::new().fill(PANEL).inner_margin(Margin::same(16)).stroke(Stroke::new(1.0, LINE)))
+            .show(ui, |ui| self.side(ui, now));
+        egui::CentralPanel::default().frame(Frame::new().fill(scene::BG)).show(ui, |ui| self.scene_ui(ui, now));
+        if self.dialog.is_some() {
+            self.dialog_ui(&ctx, now);
+        }
+        if self.settings_open {
+            self.settings_ui(&ctx);
+        }
+        if self.dirty && now - self.last_save > 0.8 {
+            self.dirty = false;
+            self.last_save = now;
+            self.save_err = data::save(&self.store).err();
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(16));
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        let _ = data::save(&self.store);
+    }
+}
+
+// ---------- helpers ----------
+
+fn look(a: &Agent) -> scene::Look {
+    scene::Look { shirt: scene::rgb(a.shirt), skin: scene::rgb(a.skin), hair: a.hair, hair_c: scene::rgb(a.hair_c), glasses: a.visor }
+}
+
+fn heading(ui: &mut egui::Ui, t: &str) {
+    ui.label(RichText::new(t).font(scene::bold(16.0)).color(INK));
+}
+
+fn primary_btn(t: &str) -> egui::Button<'static> {
+    egui::Button::new(RichText::new(t.to_string()).font(scene::semi(14.0)).color(Color32::WHITE))
+        .fill(PRIMARY)
+        .stroke(Stroke::NONE)
+        .corner_radius(8)
+        .min_size(vec2(0.0, 34.0))
+}
+
+fn soft_btn(t: &str, c: Color32) -> egui::Button<'static> {
+    egui::Button::new(RichText::new(t.to_string()).font(scene::semi(14.0)).color(c))
+        .fill(scene::light(c, 0.9))
+        .stroke(Stroke::new(1.0, scene::light(c, 0.65)))
+        .corner_radius(8)
+        .min_size(vec2(0.0, 34.0))
+}
+
+fn chip(ui: &mut egui::Ui, t: &str, c: Color32) {
+    let g = ui.painter().layout_no_wrap(t.to_string(), scene::semi(12.5), scene::dark(c, 0.85));
+    let (rect, _) = ui.allocate_exact_size(g.size() + vec2(20.0, 8.0), Sense::hover());
+    ui.painter().rect_filled(rect, rect.height() / 2.0, scene::light(c, 0.85));
+    ui.painter().circle_filled(pos2(rect.left() + 8.0, rect.center().y), 3.0, c);
+    ui.painter().galley(rect.min + vec2(14.0, 4.0), g, c);
+}
+
+fn skill_chip(ui: &mut egui::Ui, t: &str, c: Color32) -> egui::Response {
+    ui.add(
+        egui::Button::new(RichText::new(format!("{t}  ×")).small().color(scene::dark(c, 0.8)))
+            .fill(scene::light(c, 0.86))
+            .stroke(Stroke::new(1.0, scene::light(c, 0.5)))
+            .corner_radius(12),
+    )
+    .on_hover_text("Remove this skill")
+}
+
+fn card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) -> egui::Response {
+    let r = Frame::new().fill(Color32::WHITE).stroke(Stroke::new(1.0, LINE)).corner_radius(10).inner_margin(Margin::same(10)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        add(ui)
+    });
+    let resp = ui.interact(r.response.rect, r.response.id.with("click"), Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_stroke(r.response.rect, 10.0, Stroke::new(1.5, PRIMARY), StrokeKind::Inside);
+    }
+    resp
+}
+
+fn bubble(ui: &mut egui::Ui, text: &str, user: bool, maxw: f32) {
+    let layout = if user { Layout::right_to_left(Align::TOP) } else { Layout::left_to_right(Align::TOP) };
+    ui.with_layout(layout, |ui| {
+        Frame::new()
+            .fill(if user { PRIMARY } else { CARD })
+            .stroke(Stroke::new(1.0, if user { PRIMARY } else { LINE }))
+            .corner_radius(CornerRadius { nw: 12, ne: 12, sw: if user { 12 } else { 3 }, se: if user { 3 } else { 12 } })
+            .inner_margin(Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.set_max_width(maxw);
+                ui.add(egui::Label::new(RichText::new(text).color(if user { Color32::WHITE } else { INK })).wrap());
+            });
+    });
+    ui.add_space(4.0);
+}
+
+fn swatch(ui: &mut egui::Ui, c: [u8; 3], on: bool) -> bool {
+    let (rect, r) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
+    let p = ui.painter();
+    p.circle_filled(rect.center(), 10.0, scene::rgb(c));
+    if on {
+        p.circle_stroke(rect.center(), 12.5, Stroke::new(2.0, PRIMARY));
+    } else if r.hovered() {
+        p.circle_stroke(rect.center(), 12.5, Stroke::new(1.0, MUTED));
+    }
+    r.clicked()
+}
+
+fn setup_style(ctx: &egui::Context) {
+    let mut fonts = FontDefinitions::default();
+    fonts.font_data.insert("inter".into(), Arc::new(FontData::from_static(include_bytes!("../assets/Inter-Regular.ttf"))));
+    fonts.font_data.insert("inter-sb".into(), Arc::new(FontData::from_static(include_bytes!("../assets/Inter-SemiBold.ttf"))));
+    fonts.font_data.insert("inter-b".into(), Arc::new(FontData::from_static(include_bytes!("../assets/Inter-Bold.ttf"))));
+    let fallback = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
+    if let Some(f) = fonts.families.get_mut(&FontFamily::Proportional) {
+        f.insert(0, "inter".into());
+    }
+    let with = |first: &str| {
+        let mut v = vec![first.to_string()];
+        v.extend(fallback.iter().cloned());
+        v
+    };
+    fonts.families.insert(FontFamily::Name("semi".into()), with("inter-sb"));
+    fonts.families.insert(FontFamily::Name("bold".into()), with("inter-b"));
+    ctx.set_fonts(fonts);
+    ctx.set_theme(Theme::Light);
+    ctx.style_mut_of(Theme::Light, |s| {
+        use egui::TextStyle::*;
+        s.text_styles.insert(Body, FontId::proportional(14.5));
+        s.text_styles.insert(Button, FontId::proportional(14.0));
+        s.text_styles.insert(Small, FontId::proportional(12.5));
+        s.text_styles.insert(Heading, FontId::new(20.0, FontFamily::Name("bold".into())));
+        s.spacing.item_spacing = vec2(8.0, 7.0);
+        s.spacing.button_padding = vec2(12.0, 6.0);
+        s.spacing.interact_size.y = 30.0;
+        let v = &mut s.visuals;
+        v.panel_fill = PANEL;
+        v.window_fill = Color32::WHITE;
+        v.window_stroke = Stroke::new(1.0, LINE);
+        v.extreme_bg_color = Color32::from_rgb(251, 250, 248);
+        v.faint_bg_color = CARD;
+        v.hyperlink_color = PRIMARY;
+        v.override_text_color = Some(INK);
+        v.selection.bg_fill = scene::light(PRIMARY, 0.72);
+        v.selection.stroke = Stroke::new(1.0, PRIMARY);
+        v.window_corner_radius = CornerRadius::same(14);
+        v.menu_corner_radius = CornerRadius::same(10);
+        for w in [&mut v.widgets.noninteractive, &mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
+            w.corner_radius = CornerRadius::same(8);
+        }
+        v.widgets.inactive.bg_fill = Color32::from_rgb(244, 241, 236);
+        v.widgets.inactive.weak_bg_fill = Color32::from_rgb(244, 241, 236);
+        v.widgets.inactive.bg_stroke = Stroke::new(1.0, LINE);
+        v.widgets.hovered.bg_fill = Color32::from_rgb(238, 234, 248);
+        v.widgets.hovered.weak_bg_fill = Color32::from_rgb(238, 234, 248);
+        v.widgets.hovered.bg_stroke = Stroke::new(1.0, scene::light(PRIMARY, 0.3));
+        v.widgets.active.bg_stroke = Stroke::new(1.5, PRIMARY);
+        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, LINE);
+    });
+}

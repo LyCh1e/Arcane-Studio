@@ -1,0 +1,662 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agent studio</title>
+<meta name="claude:search" content="An agent studio where you hire AI agents, give each a role, instructions and a look, and assign them tasks. Each agent sits at a desk in an illustrated office and is animated as it reads the brief, walks to the bookshelf or whiteboard, thinks and types its answer. Agents can hand finished work to a teammate, and you can chat with each one in character, like a small animated team or office simulator for AI assistants.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Rubik:wght@400;500;700&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;
+--blue:#2433c9;--sun:#ffc531;--coral:#ff5a4e;--ok:#12a36b;
+--bg:light-dark(#ffffff,#14122a);--ink:light-dark(#141629,#f3f1ff);--mut:light-dark(#5b5f78,#b3afd0);
+--line:light-dark(#e4e1f0,#2e2a4d);--card:light-dark(#f6f4ff,#1d1a38);
+--wall:light-dark(#ffe3c2,#2b2452);--skirt:light-dark(#f0c79c,#221c44);--floor:light-dark(#f2b880,#3a2f63);--plank:light-dark(#e2a46b,#33295a);
+--dtop:light-dark(#fffaf3,#d9d2f5);--dfront:light-dark(#ead7bf,#8a7fc0);--chair:light-dark(#3a3f63,#1b1836);
+--sky1:light-dark(#7cc4ff,#0d1240);--sky2:light-dark(#ffe0b3,#3b2a78);--wood:light-dark(#b8743f,#6d4a8a);--woodd:light-dark(#8f5328,#4d3266)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 Rubik,system-ui,sans-serif;overflow-x:clip;display:flex;flex-direction:column}
+button,input,select,textarea{font:inherit;color:inherit}
+header{background:var(--blue);color:#fff;display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:12px max(16px,3vw)}
+header h1{font-size:clamp(24px,3vw,34px);line-height:1.05;margin:0;font-weight:700}
+#sum{opacity:.85;font-size:15px;flex:1}
+.btn{min-height:44px;padding:0 18px;border-radius:12px;border:0;cursor:pointer;font-weight:500;background:var(--blue);color:#fff}
+.btn.sun{background:var(--sun);color:#1a1530}
+.btn.ghost{background:transparent;color:var(--ink);border:1.5px solid var(--line)}
+.btn.red{background:transparent;color:var(--coral);border:1.5px solid currentColor}
+.btn:disabled{opacity:.45;cursor:default}
+:focus-visible{outline:3px solid var(--sun);outline-offset:2px}
+main{flex:1;display:grid;grid-template-columns:minmax(0,1fr)}
+#stage{background:var(--floor);display:flex;align-items:center;justify-content:center}
+#scene{width:100%;height:auto;display:block;max-height:100%}
+#panel{padding:20px max(16px,2.5vw) 32px;border-top:1px solid var(--line)}
+@media(min-width:900px){main{grid-template-columns:minmax(0,1.65fr) minmax(320px,1fr);min-height:0}#stage{min-height:0;overflow:hidden}#scene{height:100%}#panel{overflow:auto;border-top:0;border-left:1px solid var(--line)}}
+@media(max-width:600px){#sum{order:3;flex-basis:100%}#hire{margin-left:auto}}
+h2{font-size:22px;line-height:1.15;margin:0 0 4px}
+.mut{color:var(--mut);font-size:14px}
+.note{font-size:14px;background:var(--card);border-radius:10px;padding:8px 12px;margin:0 0 14px}
+.list{display:grid;gap:10px;margin:14px 0}
+.card{display:flex;align-items:center;gap:12px;padding:10px 12px;border-radius:14px;background:var(--card);border:1.5px solid transparent;cursor:pointer;text-align:left;width:100%;min-height:64px}
+.card:hover{border-color:var(--line)}
+.card b{display:block;font-weight:500}
+.av{width:44px;height:44px;flex:none;border-radius:50%;background:var(--wall);overflow:hidden}
+.chip{margin-left:auto;font-size:13px;padding:3px 10px;border-radius:99px;background:var(--line);white-space:nowrap}
+.chip.work{background:var(--sun);color:#1a1530}.chip.done{background:var(--ok);color:#fff}.chip.err{background:var(--coral);color:#fff}
+.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+label{font-size:14px;font-weight:500;display:block;margin:14px 0 6px}
+textarea,input[type=text],select{width:100%;font-size:16px;border:1.5px solid var(--line);border-radius:12px;padding:10px 12px;background:var(--bg);min-height:44px}
+textarea{resize:vertical;min-height:96px}
+.check{display:flex;gap:8px;align-items:center;font-weight:400;min-height:44px;margin:4px 0}
+.check input{width:20px;height:20px}
+.steps{display:flex;gap:4px;margin:16px 0 10px;flex-wrap:wrap}
+.steps span{flex:1 1 70px;font-size:13px;padding:6px 8px 4px;border-top:4px solid var(--line);color:var(--mut)}
+.steps span.on{border-color:var(--sun);color:var(--ink);font-weight:500}
+.steps span.past{border-color:var(--blue);color:var(--ink)}
+#out{white-space:pre-wrap;background:var(--card);border-radius:14px;padding:14px 16px;min-height:120px;font-size:15px;overflow-wrap:anywhere}
+#out.empty{color:var(--mut)}
+#srcs a{display:block;font-size:14px;color:var(--blue);overflow-wrap:anywhere}
+:root[data-theme=dark] #srcs a{color:#9fb0ff}
+@media(prefers-color-scheme:dark){:root:not([data-theme=light]) #srcs a{color:#9fb0ff}}
+.presets{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px;margin-top:12px}
+.presets button{min-height:64px;text-align:left;padding:10px 12px;border-radius:14px;border:1.5px solid var(--line);background:var(--bg);cursor:pointer}
+.presets b{display:block;font-weight:500}
+.tabs{display:flex;gap:6px;margin:16px 0 4px;border-bottom:1.5px solid var(--line)}
+.tabs button{min-height:44px;padding:0 16px;border:0;background:none;cursor:pointer;font-weight:500;color:var(--mut);border-bottom:3px solid transparent;margin-bottom:-1.5px}
+.tabs button[aria-selected=true]{color:var(--ink);border-color:var(--blue)}
+#msgs{display:flex;flex-direction:column;gap:8px;max-height:52vh;overflow:auto;padding:12px 0}
+.m{max-width:85%;padding:9px 13px;border-radius:16px;white-space:pre-wrap;overflow-wrap:anywhere;font-size:15px}
+.m.u{margin-left:auto;background:var(--blue);color:#fff;border-bottom-right-radius:4px}
+.m.a{background:var(--card);border-bottom-left-radius:4px}.m.p{color:var(--mut)}
+#chatF{display:flex;gap:8px;align-items:flex-end}#chatF textarea{min-height:52px;flex:1}
+dialog{border:0;border-radius:20px;padding:0;width:min(560px,calc(100vw - 24px));background:var(--bg);color:var(--ink)}
+dialog::backdrop{background:#0b0a1a99}
+#form{padding:20px;display:grid;gap:2px}
+.fgrid{display:grid;grid-template-columns:140px minmax(0,1fr);gap:16px;align-items:start}
+@media(max-width:480px){.fgrid{grid-template-columns:minmax(0,1fr)}#pv{max-width:140px;margin:auto}}
+#pv{width:100%;background:var(--wall);border-radius:16px}
+.sw{display:flex;gap:6px;flex-wrap:wrap}
+.sw input{appearance:none;width:34px;height:34px;border-radius:50%;margin:0;cursor:pointer;border:3px solid var(--bg);box-shadow:0 0 0 1.5px var(--line)}
+.sw input:checked{box-shadow:0 0 0 3px var(--ink)}
+#toast{position:fixed;left:50%;bottom:20px;transform:translateX(-50%);background:var(--ink);color:var(--bg);padding:8px 8px 8px 16px;border-radius:14px;display:none;align-items:center;gap:12px;z-index:9}
+#toast button{background:transparent;color:var(--sun);border:0;min-height:40px;font-weight:700;cursor:pointer}
+
+/* scene */
+.wall{fill:var(--wall)}.skirt{fill:var(--skirt)}.floor{fill:var(--floor)}.plank{stroke:var(--plank);stroke-width:3}
+.s1{stop-color:var(--sky1)}.s2{stop-color:var(--sky2)}
+.wood{fill:var(--wood)}.woodd{fill:var(--woodd)}
+.frame{fill:#fff}
+.night{display:none}
+:root[data-theme=dark] .night{display:inline}:root[data-theme=dark] .day{display:none}
+@media(prefers-color-scheme:dark){:root:not([data-theme=light]) .night{display:inline}:root:not([data-theme=light]) .day{display:none}}
+.dtop{fill:var(--dtop)}.dfront{fill:var(--dfront)}.chair{fill:var(--chair)}
+.tag{font-size:13px;font-weight:500;fill:#2a2340}
+.cloud{animation:drift 60s linear infinite}
+@keyframes drift{from{transform:translateX(-60px)}to{transform:translateX(220px)}}
+.slot{cursor:pointer}
+.slot .ring{fill:none;stroke:var(--sun);stroke-width:5;opacity:0}
+.slot.sel .ring{opacity:1}
+.empty .ghost{opacity:.35}
+.empty .plus{fill:var(--blue)}
+.empty:hover .ghost{opacity:.6}
+.bod{transition:transform 1.7s ease-in-out}
+.bob,.head,.armL,.armR,.legL,.legR,.ln,.chk,.bulb,.paper{transform-box:fill-box}
+.armL,.armR{transform-origin:50% 6%}.legL,.legR{transform-origin:50% 0}.head{transform-origin:50% 95%}
+.ln{transform-origin:0 50%}
+.eye{transform-box:fill-box;transform-origin:center;animation:blink 5s infinite}
+@keyframes blink{0%,95%,100%{transform:scaleY(1)}97%{transform:scaleY(.1)}}
+.paper,.think,.chk,.bang,.bub{display:none}
+.idle .bob{animation:breathe 3.6s ease-in-out infinite}
+@keyframes breathe{50%{transform:translateY(-1.5px)}}
+.idle .scr,.done .scr{opacity:.5}
+.typing .armL{animation:tap .2s ease-in-out infinite alternate}
+.typing .armR{animation:tap .2s .1s ease-in-out infinite alternate}
+@keyframes tap{to{transform:translateY(-4px) rotate(4deg)}}
+.typing .ln{animation:grow 1.6s steps(8) infinite}
+.typing .ln:nth-child(2){animation-delay:.4s}.typing .ln:nth-child(3){animation-delay:.8s}.typing .ln:nth-child(4){animation-delay:1.2s}
+@keyframes grow{from{transform:scaleX(0)}to{transform:scaleX(1)}}
+.thinking .think{display:inline}
+.thinking .head{animation:tilt 2.4s ease-in-out infinite}
+@keyframes tilt{0%,100%{transform:rotate(-7deg)}50%{transform:rotate(6deg)}}
+.thinking .armR{animation:chin 2.4s ease-in-out infinite}
+@keyframes chin{0%,100%{transform:rotate(150deg)}50%{transform:rotate(140deg)}}
+.bulb{transform-origin:50% 100%;animation:glow 1.2s ease-in-out infinite alternate}
+@keyframes glow{from{opacity:.35;transform:scale(.85)}to{opacity:1;transform:scale(1.05)}}
+.reading .paper,.research .paper,.walking.carry .paper{display:inline}
+.reading .head{animation:nod 1.4s ease-in-out infinite}
+@keyframes nod{50%{transform:rotate(5deg) translateY(1px)}}
+.reading .armL,.research .armL{transform:rotate(-28deg)}.reading .armR,.research .armR{transform:rotate(28deg)}
+.research .bob{animation:sway 1.8s ease-in-out infinite}
+@keyframes sway{0%,100%{transform:rotate(-3deg)}50%{transform:rotate(3deg)}}
+.walking .legL{animation:step .38s ease-in-out infinite alternate}
+.walking .legR{animation:step .38s ease-in-out infinite alternate-reverse}
+@keyframes step{from{transform:rotate(-22deg)}to{transform:rotate(22deg)}}
+.walking .bob{animation:hop .38s ease-in-out infinite alternate}
+@keyframes hop{to{transform:translateY(-3px)}}
+.done .chk{display:inline;transform-origin:center;animation:pop .5s cubic-bezier(.3,1.6,.5,1) both}
+@keyframes pop{from{transform:scale(0)}}
+.done .armL{animation:cheerL 1.2s ease-in-out 2 alternate}.done .armR{animation:cheerR 1.2s ease-in-out 2 alternate}
+@keyframes cheerL{to{transform:rotate(155deg)}}@keyframes cheerR{to{transform:rotate(-155deg)}}
+.error .bang{display:inline}
+.stretch .armL{animation:cheerL 1.1s ease-in-out 2 alternate}.stretch .armR{animation:cheerR 1.1s ease-in-out 2 alternate}
+.look .head{animation:look 2.2s ease-in-out}
+@keyframes look{30%{transform:rotate(-10deg)}70%{transform:rotate(10deg)}}
+.busy .bub{display:inline}
+.bub rect{fill:#fff;stroke:#2a2340;stroke-width:1.5}.bub text{font-size:13px;fill:#2a2340;font-weight:500}
+.plane{fill:#fff;stroke:#2a2340;stroke-width:1.5}
+@media(prefers-reduced-motion:reduce){#scene *,#scene{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<header>
+  <h1>Agent studio</h1>
+  <span id="sum">Opening the studio…</span>
+  <button class="btn sun" id="hire" type="button">Hire an agent</button>
+</header>
+<main>
+  <div id="stage">
+    <svg id="scene" viewBox="0 0 1000 620" preserveAspectRatio="xMidYMid meet" role="img" aria-label="The office where your agents work">
+      <defs>
+        <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1"><stop offset="0" class="s1"/><stop offset="1" class="s2"/></linearGradient>
+        <clipPath id="win"><rect width="200" height="140"/></clipPath>
+      </defs>
+      <rect class="wall" x="-3000" y="-3000" width="7000" height="3272"/>
+      <rect class="floor" x="-3000" y="272" width="7000" height="3000"/>
+      <g class="plank"><line x1="-3000" y1="318" x2="4000" y2="318"/><line x1="-3000" y1="378" x2="4000" y2="378"/><line x1="-3000" y1="452" x2="4000" y2="452"/><line x1="-3000" y1="540" x2="4000" y2="540"/></g>
+      <rect class="skirt" x="-3000" y="262" width="7000" height="12"/>
+      <!-- window -->
+      <g transform="translate(400,46)">
+        <rect class="frame" x="-9" y="-9" width="218" height="158" rx="8"/>
+        <g clip-path="url(#win)">
+          <rect fill="url(#sky)" width="200" height="140"/>
+          <g class="day"><circle cx="152" cy="38" r="17" fill="#fff3b0"/><g class="cloud"><ellipse cx="20" cy="40" rx="26" ry="9" fill="#fff"/><ellipse cx="34" cy="33" rx="15" ry="10" fill="#fff"/></g></g>
+          <g class="night" fill="#fff"><circle cx="150" cy="36" r="14" fill="#fff6d8"/><circle cx="157" cy="31" r="12" fill="#0d1240"/><circle cx="30" cy="22" r="1.6"/><circle cx="72" cy="48" r="1.3"/><circle cx="112" cy="16" r="1.5"/><circle cx="186" cy="70" r="1.2"/><circle cx="50" cy="70" r="1"/></g>
+          <path d="M0,140 V96 h22 v-20 h20 v34 h16 v-46 h26 v52 h14 v-28 h24 v40 h18 v-58 h22 v66 h18 v-24 h20 v44z" fill="#3b3f7a" opacity=".55"/>
+        </g>
+        <rect class="frame" x="96" y="0" width="8" height="140"/><rect class="frame" x="0" y="66" width="200" height="7"/>
+      </g>
+      <!-- clock -->
+      <g transform="translate(318,92)"><circle r="27" fill="#fff" stroke="#2a2340" stroke-width="4"/><g stroke="#2a2340" stroke-linecap="round"><line id="hh" y2="-13" stroke-width="4"/><line id="hm" y2="-20" stroke-width="2.5"/></g><circle r="3" fill="var(--coral)"/></g>
+      <!-- bookshelf -->
+      <g transform="translate(38,62)">
+        <rect class="woodd" width="158" height="210" rx="4"/><rect class="wood" x="8" y="8" width="142" height="194"/>
+        <g class="woodd"><rect x="8" y="64" width="142" height="7"/><rect x="8" y="132" width="142" height="7"/></g>
+        <g><rect x="14" y="20" width="14" height="44" fill="#ff5a4e"/><rect x="30" y="26" width="12" height="38" fill="#2433c9"/><rect x="44" y="16" width="16" height="48" fill="#ffc531"/><rect x="62" y="28" width="11" height="36" fill="#1aa6a6"/><rect x="78" y="22" width="14" height="42" fill="#fff" transform="rotate(10 85 64)"/><rect x="104" y="24" width="18" height="40" fill="#8b4bd8"/><rect x="124" y="30" width="12" height="34" fill="#ff7ab6"/>
+          <rect x="16" y="90" width="16" height="42" fill="#2433c9"/><rect x="34" y="96" width="12" height="36" fill="#fff"/><rect x="48" y="86" width="14" height="46" fill="#1aa6a6"/><rect x="66" y="94" width="18" height="38" fill="#ff5a4e"/><rect x="100" y="104" width="44" height="12" fill="#ffc531"/><rect x="104" y="116" width="40" height="16" fill="#2433c9"/>
+          <rect x="14" y="156" width="20" height="46" fill="#ffc531"/><rect x="36" y="160" width="12" height="42" fill="#8b4bd8"/><rect x="50" y="150" width="14" height="52" fill="#ff5a4e"/><rect x="84" y="158" width="16" height="44" fill="#1aa6a6" transform="rotate(-12 92 202)"/><rect x="112" y="152" width="14" height="50" fill="#fff"/><rect x="128" y="162" width="14" height="40" fill="#2433c9"/></g>
+      </g>
+      <!-- plant -->
+      <g transform="translate(226,272)"><path d="M0,-40 C-30,-60 -34,-96 -10,-108 C-6,-80 -2,-60 0,-40Z M0,-40 C26,-70 40,-90 22,-116 C10,-90 4,-64 0,-40Z M0,-44 C-6,-80 4,-118 10,-130 C14,-100 8,-70 0,-44Z" fill="#1f9d5c"/><path d="M-16,-40 h32 l-5,40 h-22z" fill="#ff5a4e"/></g>
+      <!-- whiteboard -->
+      <g transform="translate(680,52)">
+        <rect x="-6" y="-6" width="212" height="142" rx="6" fill="#c9c6d8"/><rect width="200" height="130" rx="3" fill="#fff"/>
+        <g fill="none" stroke-width="3" stroke-linecap="round"><path d="M18,30 h60 M18,46 h42 M18,62 h52" stroke="#2433c9"/><path d="M110,20 l30,26 l34,-12" stroke="#ff5a4e"/><circle cx="140" cy="46" r="6" stroke="#ff5a4e"/><path d="M20,100 h30 v-14 h30 v-18 h30 v32" stroke="#1aa6a6"/><path d="M128,86 h50 M128,102 h34" stroke="#2a2340"/></g>
+        <rect x="70" y="132" width="60" height="6" rx="2" fill="#9b98ad"/>
+      </g>
+      <!-- coffee -->
+      <g transform="translate(912,150)"><rect x="-6" y="112" width="70" height="10" class="woodd"/><rect width="58" height="112" rx="8" fill="#2a2340"/><rect x="8" y="12" width="42" height="22" rx="4" fill="#6ff0c8"/><rect x="18" y="52" width="22" height="10" fill="#4a4366"/><path d="M20,88 h18 v18 h-18z" fill="#fff"/><path d="M24,82 q3,-6 0,-12 M32,82 q3,-6 0,-12" stroke="#c9c6d8" stroke-width="2" fill="none"/></g>
+      <g id="desks"></g>
+      <g id="fx"></g>
+    </svg>
+  </div>
+  <section id="panel" aria-live="polite"></section>
+</main>
+
+<dialog id="dlg">
+  <form id="form" method="dialog">
+    <h2 id="dlgT">Hire an agent</h2>
+    <div class="fgrid">
+      <svg id="pv" viewBox="-80 -150 160 205" aria-hidden="true"></svg>
+      <div>
+        <label for="f-name">Name</label>
+        <input type="text" id="f-name" maxlength="24" required autocomplete="off">
+        <label for="f-kind">Role</label>
+        <select id="f-kind"></select>
+      </div>
+    </div>
+    <label for="f-ins">Instructions</label>
+    <textarea id="f-ins" rows="3"></textarea>
+    <label>Shirt</label><div class="sw" id="f-shirt"></div>
+    <label>Skin</label><div class="sw" id="f-skin"></div>
+    <label for="f-hair">Hair</label>
+    <div class="row"><select id="f-hair" style="flex:1 1 140px"><option value="short">Short</option><option value="bun">Bun</option><option value="curly">Curly</option><option value="long">Long</option><option value="none">None</option></select><div class="sw" id="f-hairc"></div></div>
+    <div class="row" style="margin-top:20px;justify-content:flex-end">
+      <button class="btn ghost" type="button" id="f-cancel">Cancel</button>
+      <button class="btn" type="submit" id="f-save">Hire</button>
+    </div>
+  </form>
+</dialog>
+<div id="toast" role="status"><span id="toastT"></span><button type="button" id="undo">Undo</button></div>
+
+<script>
+{
+const $=s=>document.querySelector(s);
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const KINDS={
+  researcher:{role:'Researcher',spot:'shelf',web:true,ins:'Gather the key facts, figures and open questions on the topic. Be specific, say where you are unsure, and keep notes tidy for a teammate.'},
+  writer:{role:'Writer',ins:'Turn the material into clear, engaging prose for a general reader, with a strong opening and short paragraphs.'},
+  editor:{role:'Editor',ins:'Tighten the text, fix errors and unclear phrasing, and return the improved final version followed by a three-bullet change log.'},
+  analyst:{role:'Analyst',spot:'board',ins:'Break the problem down, compare the options with pros and cons, and finish with a clear recommendation and why.'},
+  planner:{role:'Planner',spot:'board',ins:'Produce a step-by-step plan with order, rough timing and what could go wrong at each step.'},
+  coder:{role:'Coder',ins:'Write clean, commented code that solves the task, then explain briefly how to run it.'},
+  custom:{role:'Generalist',ins:'Do the task carefully and clearly.'}
+};
+const SPOTS={shelf:{x:118,y:286,label:'At the bookshelf',step:'Research'},board:{x:780,y:286,label:'At the whiteboard',step:'Sketch'},coffee:{x:900,y:292}};
+const SHIRTS=['#ff5a4e','#2433c9','#ffc531','#1aa6a6','#8b4bd8','#ff7ab6','#2a2340','#f28c28'];
+const SKINS=['#f8d7b8','#eab48a','#c98b5e','#9a6440','#6b4329'];
+const HAIRC=['#24170f','#6b3e1f','#d9a441','#c2412d','#b9b6c9','#2433c9'];
+const SX=[140,380,620,860],SY=[404,548];
+const slotXY=i=>({x:SX[i%4],y:SY[i>>2]});
+const LABEL={idle:'Idle',reading:'Reading',walking:'Walking',research:'Researching',thinking:'Thinking',typing:'Writing',done:'Done',stopped:'Stopped',error:'Needs attention'};
+
+let tab='task',agents=[],rt={},sel=null,col=null,sample=null,webOK=false,ready=false,offline=false,loadNote='';
+const q={};
+
+function hair(a){
+  const c=a.hairC||HAIRC[0];
+  if(a.hair==='none')return['',''];
+  const cap=`<path d="M-21,-64 a21,21 0 0 1 42,0 q-8,-11 -21,-11 q-13,0 -21,11z" fill="${c}"/>`;
+  if(a.hair==='bun')return['',cap+`<circle cy="-91" r="9" fill="${c}"/>`];
+  if(a.hair==='curly')return['',[[-17,-72],[-9,-83],[3,-86],[14,-80],[20,-69],[-21,-62],[21,-60]].map(([x,y])=>`<circle cx="${x}" cy="${y}" r="8.5" fill="${c}"/>`).join('')];
+  if(a.hair==='long')return[`<rect x="-23" y="-70" width="46" height="40" rx="10" fill="${c}"/>`,cap];
+  return['',cap];
+}
+function person(a){
+  const s=a.skin||SKINS[0],sh=a.shirt||SHIRTS[1],[hb,hf]=hair(a);
+  return `<g class="bod"><g class="bob">
+  <g><rect class="legL" x="-14" y="2" width="12" height="30" rx="5" fill="#2a2a3d"/><rect class="legR" x="2" y="2" width="12" height="30" rx="5" fill="#2a2a3d"/></g>
+  <rect x="-23" y="-47" width="46" height="52" rx="17" fill="${sh}"/><path d="M-8,-47 l8,9 l8,-9z" fill="#fff" opacity=".85"/>
+  <g class="head">${hb}<rect x="-6" y="-50" width="12" height="8" fill="${s}"/><circle cy="-66" r="20" fill="${s}"/>${hf}
+   <ellipse class="eye" cx="-7" cy="-64" rx="2.4" ry="3" fill="#1b1530"/><ellipse class="eye" cx="7" cy="-64" rx="2.4" ry="3" fill="#1b1530"/>
+   <path d="M-5,-56 q5,4 10,0" stroke="#1b1530" stroke-width="2" fill="none" stroke-linecap="round"/><circle cx="-12" cy="-58" r="3" fill="#ff7a7a" opacity=".35"/><circle cx="12" cy="-58" r="3" fill="#ff7a7a" opacity=".35"/></g>
+  <g class="paper"><rect x="-17" y="-40" width="34" height="24" rx="2" fill="#fff" stroke="#b8b4cc"/><path d="M-11,-33 h22 M-11,-27 h18 M-11,-21 h20" stroke="#8f8aa8" stroke-width="2"/></g>
+  <g class="armL"><rect x="-29" y="-42" width="11" height="34" rx="5.5" fill="${sh}"/><circle cx="-23.5" cy="-8" r="5.5" fill="${s}"/></g>
+  <g class="armR"><rect x="18" y="-42" width="11" height="34" rx="5.5" fill="${sh}"/><circle cx="23.5" cy="-8" r="5.5" fill="${s}"/></g>
+  <g class="think"><circle cx="26" cy="-90" r="3" fill="#fff" stroke="#2a2340"/><circle cx="34" cy="-101" r="4.5" fill="#fff" stroke="#2a2340"/><g class="bulb"><circle cx="46" cy="-120" r="10" fill="#ffd94a" stroke="#2a2340" stroke-width="1.5"/><rect x="42" y="-111" width="8" height="6" rx="1" fill="#8f8aa8"/></g></g>
+  <g class="chk"><circle cx="28" cy="-86" r="12" fill="#12a36b"/><path d="M22,-86 l4,4 l8,-8" stroke="#fff" stroke-width="3" fill="none" stroke-linecap="round"/></g>
+  <g class="bang"><circle cx="28" cy="-86" r="12" fill="#ff5a4e"/><rect x="26.5" y="-93" width="3" height="9" fill="#fff"/><circle cx="28" cy="-79.5" r="1.8" fill="#fff"/></g>
+  <g class="bub" transform="translate(0,-132)"><rect x="-50" y="-15" width="100" height="28" rx="14"/><path d="M-6,13 l6,8 l6,-8" fill="#fff" stroke="#2a2340" stroke-width="1.5"/><path d="M-5,12 h10" stroke="#fff" stroke-width="3"/><text y="4" text-anchor="middle"></text></g>
+  </g></g>`;
+}
+function desk(a,ghost){
+  const nm=a?esc(a.name.length>14?a.name.slice(0,13)+'…':a.name):'';
+  return `<g class="${ghost?'ghost':''}"><rect class="dtop" x="-72" y="-9" width="144" height="13" rx="3"/><rect class="dfront" x="-66" y="4" width="132" height="42" rx="3"/>
+  <rect x="-6" y="-16" width="40" height="7" rx="2" fill="#3a3f63" transform="translate(-28,0)"/>
+  <g transform="translate(46,-34)"><rect x="-4" y="16" width="8" height="10" fill="#6d6a85"/><rect x="-14" y="24" width="28" height="4" rx="2" fill="#6d6a85"/><rect x="-22" y="-20" width="44" height="38" rx="4" fill="#2a2340"/><g class="scr"><rect x="-18" y="-16" width="36" height="30" fill="#24306b"/><g fill="#9fe7ff"><rect class="ln" x="-14" y="-11" width="24" height="3"/><rect class="ln" x="-14" y="-4" width="28" height="3"/><rect class="ln" x="-14" y="3" width="18" height="3"/><rect class="ln" x="-14" y="9" width="22" height="3"/></g></g></g>
+  <g transform="translate(-54,-9)"><rect x="-7" y="-14" width="14" height="14" rx="3" fill="${a?a.shirt:'#fff'}"/><path d="M7,-11 q6,0 6,5 q0,5 -6,5" stroke="${a?a.shirt:'#fff'}" stroke-width="2.5" fill="none"/></g>
+  ${a?`<rect x="-46" y="14" width="92" height="22" rx="5" fill="#fff" opacity=".9"/><text class="tag" y="30" text-anchor="middle">${nm}</text>`:''}</g>`;
+}
+function slotSVG(a,i){
+  if(!a)return `<ellipse class="ring" cy="50" rx="86" ry="14"/><g class="ghost"><rect class="chair" x="-26" y="-60" width="52" height="56" rx="12"/></g>${desk(null,true)}<g class="plus" transform="translate(0,25)"><circle r="13"/><path d="M-6,0h12M0,-6v12" stroke="#fff" stroke-width="3"/></g>`;
+  return `<ellipse class="ring" cy="50" rx="86" ry="14"/><rect class="chair" x="-27" y="-64" width="54" height="60" rx="12"/>${person(a)}${desk(a)}`;
+}
+const keyOf=a=>a?[a.id,a.name,a.shirt,a.skin,a.hair,a.hairC].join('|'):'';
+function avatar(a,box='-27 -92 54 54'){return `<svg class="av" viewBox="${box}" aria-hidden="true">${person(a)}</svg>`}
+
+/* ---------- scene ---------- */
+const desksG=$('#desks');
+for(let i=0;i<8;i++){const {x,y}=slotXY(i);const g=document.createElementNS('http://www.w3.org/2000/svg','g');g.setAttribute('class','slot empty');g.id='slot'+i;g.dataset.i=i;g.setAttribute('transform',`translate(${x},${y})`);g.setAttribute('tabindex','0');g.setAttribute('role','button');desksG.appendChild(g)}
+const slotEl=i=>document.getElementById('slot'+i);
+const agentAt=i=>agents.find(a=>a.slot===i);
+function sceneClass(a){const r=rt[a.id];return r?.scene||'idle'}
+function paintSlot(i){
+  const g=slotEl(i),a=agentAt(i),k=keyOf(a);
+  if(g.dataset.k!==k){g.innerHTML=slotSVG(a,i);g.dataset.k=k;g.setAttribute('aria-label',a?`${a.name}, ${a.role}`:'Free desk: hire an agent')}
+  const r=a&&rt[a.id];
+  g.setAttribute('class',['slot',a?'ag':'empty',a?sceneClass(a):'',r?.busy?'busy':'',r?.carry?'carry':'',a&&a.id===sel?'sel':''].join(' '));
+  if(a)setBubble(a);
+}
+function paintScene(){for(let i=0;i<8;i++)paintSlot(i)}
+function setBubble(a){
+  const g=slotEl(a.slot);if(!g)return;const t=g.querySelector('.bub text'),rc=g.querySelector('.bub rect');if(!t)return;
+  const r=rt[a.id];let s='';
+  if(r?.busy){const w=r.text?r.text.trim().split(/\s+/).length:0;
+    s=r.chat?(r.text?`Replying · ${w} words`:'Thinking…'):{reading:'Reading the brief',walking:'On the way',research:(SPOTS[spotOf(a)]||{}).label||'Researching',thinking:'Thinking…',typing:`Writing · ${w} words`}[r.scene]||'Working'}
+  t.textContent=s;const w=Math.max(70,s.length*7.2+28);rc.setAttribute('x',-w/2);rc.setAttribute('width',w);
+}
+const spotOf=a=>KINDS[a.kind]?.spot;
+function setScene(a,scene,extra){const r=rt[a.id]||(rt[a.id]={});r.scene=scene;Object.assign(r,extra||{});paintSlot(a.slot);if(a.id===sel)updDetail();updSum();renderList()}
+const wait=ms=>new Promise(res=>setTimeout(res,ms));
+const reduced=matchMedia('(prefers-reduced-motion: reduce)').matches;
+async function walkTo(a,sp){
+  const g=slotEl(a.slot),{x,y}=slotXY(a.slot),b=g.querySelector('.bod');
+  desksG.appendChild(g);
+  const r=rt[a.id];r.carry=true;const prev=r.scene;setScene(a,'walking');
+  b.style.transform=`translate(${sp.x-x}px,${sp.y-32-y}px) scale(.9)`;
+  await wait(reduced?50:1750);
+}
+async function walkHome(a){
+  const g=slotEl(a.slot),b=g&&g.querySelector('.bod');if(!b)return;
+  setScene(a,'walking');b.style.transform='';
+  await wait(reduced?50:1750);
+  for(let i=0;i<8;i++)desksG.appendChild(slotEl(i));
+  rt[a.id].carry=false;
+}
+function fly(from,to){
+  return new Promise(res=>{
+    if(reduced)return res();
+    const A=slotXY(from.slot),B=slotXY(to.slot),fx=$('#fx');
+    const p=document.createElementNS('http://www.w3.org/2000/svg','path');
+    p.setAttribute('d','M-14,0 L14,-6 L-4,10 Z M14,-6 L-2,3');p.setAttribute('class','plane');fx.appendChild(p);
+    const sx=A.x,sy=A.y-60,ex=B.x,ey=B.y-60,cx=(sx+ex)/2,cy=Math.min(sy,ey)-140,T=1500,t0=performance.now();
+    (function f(now){const t=Math.min(1,(now-t0)/T),u=1-t;
+      const px=u*u*sx+2*u*t*cx+t*t*ex,py=u*u*sy+2*u*t*cy+t*t*ey,dx=2*u*(cx-sx)+2*t*(ex-cx),dy=2*u*(cy-sy)+2*t*(ey-cy);
+      p.setAttribute('transform',`translate(${px},${py}) rotate(${Math.atan2(dy,dx)*57.3})`);
+      if(t<1)requestAnimationFrame(f);else{p.remove();res()}})(t0);
+  });
+}
+// idle fidgets
+setInterval(()=>{
+  const idle=agents.filter(a=>!rt[a.id]?.busy&&(!rt[a.id]||['idle','done','stopped'].includes(rt[a.id].scene)));
+  if(!idle.length||reduced||document.hidden)return;
+  const a=idle[Math.floor(Math.random()*idle.length)],g=slotEl(a.slot),r=rt[a.id]||(rt[a.id]={});
+  const roll=Math.random();
+  if(roll<.12&&!agents.some(x=>rt[x.id]?.fidgetWalk)){
+    r.fidgetWalk=true;r.busy=false;
+    (async()=>{await walkTo(a,SPOTS.coffee);if(rt[a.id]?.busy)return;setScene(a,'idle');await wait(2200);await walkHome(a);r.fidgetWalk=false;if(!rt[a.id].busy)setScene(a,'idle')})();
+    return;
+  }
+  const c=roll<.55?'look':'stretch';g.classList.add(c);setTimeout(()=>g.classList.remove(c),2400);
+},3500);
+function tick(){const d=new Date(),m=d.getMinutes(),h=d.getHours()%12+m/60;$('#hh').setAttribute('transform',`rotate(${h*30})`);$('#hm').setAttribute('transform',`rotate(${m*6})`)}
+tick();setInterval(tick,30000);
+
+/* ---------- storage ---------- */
+const LS='agent-studio-v1';
+function lsLoad(){try{return JSON.parse(localStorage.getItem(LS)||'[]')}catch{return[]}}
+function lsSave(){try{localStorage.setItem(LS,JSON.stringify(agents))}catch{}}
+const FIELDS=['id','name','kind','role','ins','shirt','skin','hair','hairC','slot','handoff','web','task','out','outAt','sources','demo','created','chat'];
+function plain(a){const o={};for(const f of FIELDS)if(a[f]!==undefined)o[f]=a[f];return o}
+function save(a){
+  if(!col){lsSave();return}
+  q[a.id]=(q[a.id]||Promise.resolve()).then(()=>col.doc(a.id).set(plain(a))).catch(e=>{loadNote=e?.code==='quota_exceeded'?'Storage is full: delete an agent to save more.':'Could not save that change.';renderPanel()});
+}
+function remove(a){if(!col){lsSave();return}q[a.id]=(q[a.id]||Promise.resolve()).then(()=>col.doc(a.id).delete()).catch(()=>{})}
+
+/* ---------- running ---------- */
+function promptFor(a,task,from){
+  let p=`You are ${a.name}, the ${a.role} on a small AI team. ${a.ins||''}\n\n`;
+  if(from)p+=`Your teammate ${from.name} (${from.role}) handed you their finished work:\n"""\n${from.text}\n"""\n\n`;
+  p+=`Your task: ${task||(from?'Do your part with the work above, following your role.':'Introduce yourself and say what you can do.')}\n\nReply with the finished work only, in plain text (short headings and dashes for lists are fine, no markdown symbols like ** or #). Keep it under 350 words.`;
+  return p;
+}
+async function demo(a,task,r,onText){
+  await wait(1800);
+  const t=`Demo output: Claude isn't connected in this view, so ${a.name} is showing what a run looks like.\n\nOpen this page on claude.ai to have ${a.name} do real work on:\n"${task||'their standing task'}"\n\nAs ${a.role}, ${a.name} will ${(a.ins||'').charAt(0).toLowerCase()+(a.ins||'').slice(1)}`;
+  for(let i=0;i<t.length;i+=6){if(r.ctrl.signal.aborted)throw{name:'AbortError'};onText(t.slice(0,i+6));await wait(45)}
+  return{text:t,sources:[]};
+}
+async function run(a,task,from,depth=0){
+  const old=rt[a.id];if(old?.busy)return;
+  if(old?.choreo)await old.choreo;
+  const r=rt[a.id]={busy:true,scene:'reading',text:'',sources:[],ctrl:new AbortController(),from:from?.name||null,demo:!sample,choreoDone:false,started:Date.now(),carry:false};
+  setScene(a,'reading');
+  const onText=t=>{
+    if(!r.busy)return;
+    if(/^Thinking/.test(t)&&!r.text)return;
+    r.text=t;if(r.choreoDone&&r.scene!=='typing')setScene(a,'typing');else{setBubble(a);if(a.id===sel)updOut()}
+  };
+  const gen=sample
+    ?sample(promptFor(a,task,from),{signal:r.ctrl.signal,onText:({text})=>onText(text),cache:false,...(a.web&&webOK?{webSearch:true}:{})})
+    :demo(a,task,r,onText);
+  r.choreo=(async()=>{
+    await wait(reduced?300:1400);
+    const sp=SPOTS[spotOf(a)];
+    if(sp&&r.busy){await walkTo(a,sp);if(r.busy){setScene(a,'research');await wait(reduced?300:2600)}await walkHome(a)}
+    r.choreoDone=true;if(r.busy)setScene(a,r.text?'typing':'thinking');
+  })();
+  try{
+    const res=await gen;await r.choreo;
+    a=agents.find(x=>x.id===a.id)||a;
+    r.busy=false;r.text=res?.text??r.text;r.sources=(res?.sources||[]).filter(s=>/^https?:\/\//.test(s?.url||''));
+    if(res?.truncated)r.text+='\n\n(Answer was cut short.)';
+    Object.assign(a,{out:r.text,outAt:Date.now(),sources:r.sources.slice(0,8),demo:r.demo});
+    if(!from)a.task=task;
+    save(a);setScene(a,'done');
+    setTimeout(()=>{if(!rt[a.id]?.busy&&rt[a.id].scene==='done')setScene(a,'idle',{finished:true})},3200);
+    const nx=agents.find(x=>x.id===a.handoff);
+    if(nx&&nx.id!==a.id&&depth<5&&r.text){await wait(700);await fly(a,nx);run(nx,nx.task||'',{name:a.name,role:a.role,text:r.text},depth+1)}
+  }catch(e){
+    const ab=r.ctrl.signal.aborted||e?.name==='AbortError';
+    r.busy=false;r.err=ab?'':(e?.code==='rate_limited'?'Too many requests right now. Wait a minute and try again.':e?.code==='not_granted'?'Claude access was not granted for this page.':(e?.message||'Something went wrong.'));
+    if(e?.text)r.text=e.text;
+    await r.choreo.catch(()=>{});
+    setScene(a,ab?'stopped':'error');
+  }
+}
+
+/* ---------- panel ---------- */
+const panel=$('#panel');
+function chip(a){const r=rt[a.id];let s=r?.scene||'idle',cls='';
+  if(r?.busy)cls='work';else if(s==='done'||(s==='idle'&&r?.finished))cls='done',s='done';else if(s==='error')cls='err';else if(s==='walking')s='idle';
+  return `<span class="chip ${cls}">${LABEL[s]||'Idle'}</span>`}
+function updSum(){
+  if(!ready){$('#sum').textContent='Opening the studio…';return}
+  const n=agents.length,w=agents.filter(a=>rt[a.id]?.busy).length;
+  $('#sum').textContent=n?`${n} agent${n>1?'s':''} · ${w?w+' working':'all free'}`:'No agents yet';
+  $('#hire').disabled=n>=8;
+}
+function renderList(){
+  if(sel)return;
+  const L=$('#list');if(!L)return;
+  L.innerHTML=agents.map(a=>`<button class="card" type="button" data-id="${esc(a.id)}">${avatar(a)}<span><b>${esc(a.name)}</b><span class="mut">${esc(a.role)}${a.handoff&&agents.find(x=>x.id===a.handoff)?' → '+esc(agents.find(x=>x.id===a.handoff).name):''}</span></span>${chip(a)}</button>`).join('');
+}
+function renderPanel(){
+  updSum();
+  const a=agents.find(x=>x.id===sel);
+  if(!a){sel=null;
+    if(!ready){panel.innerHTML=`<h2>Opening the studio…</h2><p class="mut">${esc(loadNote)}</p>`;return}
+    panel.innerHTML=`${offline?`<p class="note">Agents are kept in this browser only in this view.</p>`:''}${loadNote?`<p class="note">${esc(loadNote)}</p>`:''}
+      ${!sample?`<p class="note">Claude isn't connected in this view, so runs are demos. Open the page on claude.ai for real work.</p>`:''}
+      ${agents.length?`<h2>Your team</h2><p class="mut">Pick an agent, or click their desk, to give them a task.</p><div class="list" id="list"></div>`
+      :`<h2>An empty office</h2><p class="mut">Hire agents to fill the desks. Each one gets a role, instructions and a look, then works on the tasks you give it while you watch.</p>`}
+      ${agents.length<8?`<h2 style="margin-top:22px;font-size:18px">Quick start</h2><div class="presets">
+        ${agents.length?'':`<button type="button" data-team="1"><b>Starter team</b><span class="mut">Researcher → writer → editor, wired to hand off</span></button>`}
+        ${Object.entries(KINDS).filter(([k])=>k!=='custom').map(([k,v])=>`<button type="button" data-kind="${k}"><b>${v.role}</b><span class="mut">${v.spot==='shelf'?'Uses the bookshelf':v.spot==='board'?'Uses the whiteboard':'Works at the desk'}</span></button>`).join('')}
+      </div>`:''}`;
+    renderList();return;
+  }
+  const others=agents.filter(x=>x.id!==a.id);
+  panel.innerHTML=`<div class="row" style="margin-bottom:14px"><button class="btn ghost" type="button" id="back">← All agents</button></div>
+   <div class="row" style="flex-wrap:nowrap">${avatar(a)}<div style="flex:1"><h2 id="dName"></h2><span class="mut" id="dRole"></span></div><span id="dChip"></span></div>
+   <p class="mut" id="dIns" style="margin:10px 0 0"></p>
+   <div class="tabs" role="tablist"><button type="button" role="tab" id="tabTask" aria-selected="${tab==='task'}">Task</button><button type="button" role="tab" id="tabChat" aria-selected="${tab==='chat'}">Chat</button></div>
+   <div id="vChat"${tab==='chat'?'':' hidden'}><div id="msgs" aria-live="polite"></div>
+    <form id="chatF"><textarea id="msg" rows="2" placeholder="Message ${esc(a.name)}…"></textarea><button class="btn" type="submit" id="send">Send</button></form>
+    <div class="row" style="margin-top:8px"><span class="mut" id="chatNote" style="flex:1"></span><button class="btn ghost" type="button" id="clearChat" style="min-height:38px">Clear chat</button></div></div>
+   <div id="vTask"${tab==='task'?'':' hidden'}>
+   <label for="task">Task</label>
+   <textarea id="task" placeholder="What should ${esc(a.name)} work on?"></textarea>
+   <label for="handoff">When done, pass the result to</label>
+   <select id="handoff"><option value="">No one</option>${others.map(o=>`<option value="${esc(o.id)}">${esc(o.name)} · ${esc(o.role)}</option>`).join('')}</select>
+   ${webOK?`<label class="check"><input type="checkbox" id="web"${a.web?' checked':''}> Search the web for current facts</label>`:''}
+   <div class="row" style="margin-top:14px"><button class="btn" type="button" id="run">Start work</button><button class="btn ghost" type="button" id="stop">Stop</button><span class="mut" id="dMode"></span></div>
+   <div class="steps" id="steps"></div>
+   <div class="row" style="justify-content:space-between;margin-top:6px"><label style="margin:0">Result</label><button class="btn ghost" type="button" id="copy" style="min-height:38px">Copy</button></div>
+   <div id="out" style="margin-top:8px"></div><div id="srcs"></div></div>
+   <div class="row" style="margin-top:24px;border-top:1px solid var(--line);padding-top:16px"><button class="btn ghost" type="button" id="edit">Edit agent</button><button class="btn red" type="button" id="del">Let go</button></div>`;
+  $('#dName').textContent=a.name;$('#dRole').textContent=a.role;$('#dIns').textContent=a.ins||'';
+  $('#task').value=a.task||'';$('#handoff').value=a.handoff&&others.some(o=>o.id===a.handoff)?a.handoff:'';
+  updDetail();
+}
+function steps(a){const sp=SPOTS[spotOf(a)];return[['reading','Read brief'],...(sp?[['research',sp.step]]:[]),['thinking','Think'],['typing','Write'],['done','Done']]}
+function updDetail(){
+  const a=agents.find(x=>x.id===sel);if(!a||!$('#steps'))return;
+  const r=rt[a.id];$('#dChip').innerHTML=chip(a);
+  const busy=!!r?.busy;$('#run').disabled=busy;$('#stop').disabled=!busy;$('#run').textContent=a.out?'Run again':'Start work';
+  $('#dMode').textContent=busy&&r.from?`Picked up work from ${r.from}`:'';
+  renderMsgs(a);
+  const st=steps(a);let cur=r?.chat?null:r?.scene;if(cur==='walking')cur=r.choreoDone?'typing':(r.scene==='walking'&&r.text?'typing':'research');
+  if(!busy||r.chat)cur=(r?.scene==='done'||r?.finished||(!r&&a.out))?'done':null;
+  const ci=st.findIndex(s=>s[0]===cur);
+  $('#steps').innerHTML=st.map(([k,l],i)=>`<span class="${i===ci?(k==='done'?'past':'on'):i<ci?'past':''}">${l}</span>`).join('');
+  updOut();
+}
+function updOut(){
+  const a=agents.find(x=>x.id===sel),o=$('#out');if(!a||!o)return;
+  const r=rt[a.id]?.chat?null:rt[a.id];let t=r?.busy?r.text:(r&&(r.err||r.scene==='stopped')?(r.err||'Stopped.')+(r.text?'\n\n'+r.text:''):a.out);
+  if(r?.busy&&!t)t=r.scene==='thinking'?`${a.name} is thinking…`:`${a.name} is getting started…`;
+  o.classList.toggle('empty',!t||!!r?.busy&&!r.text);
+  o.textContent=t||`No results yet. Give ${a.name} a task and press Start work.`;
+  const src=(r&&!r.busy&&r.sources?.length?r.sources:(!r?.busy?a.sources:[]))||[];
+  const S=$('#srcs');S.innerHTML=src.length?'<label>Sources</label>':'';
+  for(const s of src){const l=document.createElement('a');l.href=s.url;l.target='_blank';l.rel='noopener';l.textContent=s.title||s.url;S.appendChild(l)}
+  if(!r?.busy&&a.outAt){const m=document.createElement('p');m.className='mut';m.textContent='Finished '+new Date(a.outAt).toLocaleString([], {dateStyle:'medium',timeStyle:'short'})+(a.demo?' · demo run':'');S.appendChild(m)}
+}
+function select(id){if(id!==sel)tab='task';sel=id;paintScene();renderPanel();if(id&&matchMedia('(max-width:899px)').matches)panel.scrollIntoView({behavior:reduced?'auto':'smooth'})}
+
+/* ---------- chat ---------- */
+function renderMsgs(a){
+  const M=$('#msgs');if(!M)return;const r=rt[a.id],list=a.chat||[];
+  M.innerHTML='';
+  if(!list.length){const p=document.createElement('p');p.className='mut';p.textContent=`Say hi to ${a.name}. They know their role${a.out?' and their last result':''}, so you can ask about it, give feedback or brainstorm.`;M.appendChild(p)}
+  for(const m of list){const d=document.createElement('div');d.className='m '+(m.r==='u'?'u':'a');d.textContent=m.t;M.appendChild(d)}
+  if(r?.busy&&r.chat){const d=document.createElement('div');d.className='m a'+(r.text?'':' p');d.textContent=r.text||`${a.name} is thinking…`;M.appendChild(d)}
+  if(r?.chat&&!r.busy&&r.err){const d=document.createElement('p');d.className='mut';d.textContent=r.err;M.appendChild(d)}
+  M.scrollTop=M.scrollHeight;
+  const busyTask=r?.busy&&!r.chat;$('#send').disabled=!!r?.busy;$('#clearChat').disabled=!!r?.busy||!list.length;
+  $('#chatNote').textContent=busyTask?`${a.name} is busy with a task. Chat once they finish.`:(!sample?'Demo replies: Claude is not connected in this view.':'');
+}
+function chatMsgs(a){
+  let h=(a.chat||[]).slice(-24);while(h.length&&h[0].r!=='u')h=h.slice(1);
+  const ctx=`You are ${a.name}, the ${a.role} on a small AI team. ${a.ins||''}\n`+(a.out?`Your most recent finished work was:\n"""\n${a.out.slice(0,5000)}\n"""\n`:'')+(a.task?`Your current task is: ${a.task}\n`:'')+`You are chatting with the person who manages the team. Reply in character, conversationally and briefly, in plain text without markdown symbols.\n\n`;
+  return h.map((m,i)=>({role:m.r==='u'?'user':'assistant',content:(i===0?ctx:'')+m.t}));
+}
+async function chatSend(a,text){
+  if(!text||rt[a.id]?.busy)return;
+  if(rt[a.id]?.choreo)await rt[a.id].choreo;
+  a.chat=[...(a.chat||[]),{r:'u',t:text,at:Date.now()}].slice(-60);save(a);
+  const r=rt[a.id]={busy:true,chat:true,scene:'thinking',text:'',ctrl:new AbortController(),choreoDone:true};
+  setScene(a,'thinking');
+  const onText=t=>{if(!r.busy||(/^Thinking/.test(t)&&!r.text))return;r.text=t;if(r.scene!=='typing')setScene(a,'typing');else{setBubble(a);if(a.id===sel)renderMsgs(a)}};
+  try{
+    let res;
+    if(sample)res=await sample(chatMsgs(a),{signal:r.ctrl.signal,onText:({text})=>onText(text),cache:false});
+    else{await wait(1200);const t=`(Demo reply) Hi, I'm ${a.name}. Open this page on claude.ai and I'll answer for real.`;for(let i=0;i<t.length;i+=5){onText(t.slice(0,i+5));await wait(40)}res={text:t}}
+    const cur=agents.find(x=>x.id===a.id)||a;
+    r.busy=false;cur.chat=[...(cur.chat||[]),{r:'a',t:res?.text||r.text,at:Date.now()}].slice(-60);save(cur);
+    r.text='';setScene(cur,'done');setTimeout(()=>{if(!rt[cur.id]?.busy&&rt[cur.id].scene==='done')setScene(cur,'idle')},2200);
+  }catch(e){
+    r.busy=false;r.err=r.ctrl.signal.aborted?'':(e?.code==='rate_limited'?'Too many requests right now. Wait a minute and try again.':(e?.message||'Something went wrong.'));
+    setScene(a,r.err?'error':'idle');
+  }
+}
+panel.addEventListener('submit',e=>{if(e.target.id!=='chatF')return;e.preventDefault();const a=agents.find(x=>x.id===sel),m=$('#msg');if(!a||rt[a.id]?.busy)return;const t=m.value.trim();if(!t)return;m.value='';chatSend(a,t)});
+panel.addEventListener('keydown',e=>{if(e.target.id==='msg'&&e.key==='Enter'&&!e.shiftKey){e.preventDefault();$('#chatF').requestSubmit()}});
+panel.addEventListener('click',e=>{
+  const c=e.target.closest('.card');if(c)return select(c.dataset.id);
+  const k=e.target.closest('[data-kind]');if(k)return openDlg(null,k.dataset.kind);
+  if(e.target.closest('[data-team]'))return starterTeam();
+  const id=e.target.id,a=agents.find(x=>x.id===sel);
+  if(id==='back')return select(null);
+  if(!a)return;
+  if(id==='run'){const t=$('#task').value.trim();a.task=t;save(a);run(a,t)}
+  if(id==='stop')rt[a.id]?.ctrl?.abort();
+  if(id==='tabTask'||id==='tabChat'){tab=id==='tabChat'?'chat':'task';$('#vChat').hidden=tab!=='chat';$('#vTask').hidden=tab!=='task';$('#tabTask').setAttribute('aria-selected',tab==='task');$('#tabChat').setAttribute('aria-selected',tab==='chat');if(tab==='chat'){renderMsgs(a);$('#msg').focus()}}
+  if(id==='clearChat'&&!rt[a.id]?.busy){a.chat=[];save(a);renderMsgs(a)}
+  if(id==='edit')openDlg(a);
+  if(id==='del')fire(a);
+  if(id==='copy'){const t=$('#out').textContent;navigator.clipboard?.writeText(t).then(()=>{e.target.textContent='Copied';setTimeout(()=>e.target.textContent='Copy',1500)},()=>{})}
+});
+panel.addEventListener('change',e=>{
+  const a=agents.find(x=>x.id===sel);if(!a)return;
+  if(e.target.id==='handoff'){a.handoff=e.target.value||null;save(a)}
+  if(e.target.id==='web'){a.web=e.target.checked;save(a)}
+  if(e.target.id==='task'){a.task=e.target.value.trim();save(a)}
+});
+desksG.addEventListener('click',e=>{const g=e.target.closest('.slot');if(!g)return;const a=agentAt(+g.dataset.i);a?select(a.id===sel?null:a.id):openDlg(null,'researcher',+g.dataset.i)});
+desksG.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();e.target.closest('.slot')?.dispatchEvent(new MouseEvent('click',{bubbles:true}))}});
+$('#hire').onclick=()=>openDlg(null,'researcher');
+
+/* ---------- create / edit ---------- */
+const NAMES=['Ada','Milo','Rui','Noor','Juno','Kofi','Lena','Ines','Tomas','Yuki','Sami','Bea'];
+const freeSlot=pref=>pref!=null&&!agentAt(pref)?pref:[0,1,2,3,4,5,6,7].find(i=>!agentAt(i));
+const uid=()=>Date.now().toString(36)+Math.random().toString(36).slice(2,7);
+function newAgent(kind,over={}){
+  const used=new Set(agents.map(a=>a.name)),k=KINDS[kind]||KINDS.custom;
+  return{id:uid(),name:NAMES.find(n=>!used.has(n))||'Agent '+(agents.length+1),kind,role:k.role,ins:k.ins,web:!!k.web,
+    shirt:SHIRTS[agents.length%SHIRTS.length],skin:SKINS[(agents.length*2)%SKINS.length],hair:['short','bun','curly','long'][agents.length%4],hairC:HAIRC[agents.length%HAIRC.length],
+    slot:freeSlot(),handoff:null,task:'',created:Date.now(),...over};
+}
+function starterTeam(){
+  const r=newAgent('researcher',{task:'What are the most practical ways a small café can cut its energy bill?'});agents.push(r);
+  const w=newAgent('writer',{task:'Write a friendly 250-word blog post for café owners from these notes.'});agents.push(w);
+  const ed=newAgent('editor');agents.push(ed);
+  r.handoff=w.id;w.handoff=ed.id;[r,w,ed].forEach(save);paintScene();select(r.id);
+}
+let editing=null,draft=null,pendingSlot=null;
+const dlg=$('#dlg');
+$('#f-kind').innerHTML=Object.entries(KINDS).map(([k,v])=>`<option value="${k}">${v.role}</option>`).join('');
+function swatches(el,name,list){el.innerHTML=list.map((c,i)=>`<input type="radio" name="${name}" id="${name}${i}" value="${c}" style="background:${c}" aria-label="${name} colour ${i+1}">`).join('')}
+swatches($('#f-shirt'),'shirt',SHIRTS);swatches($('#f-skin'),'skin',SKINS);swatches($('#f-hairc'),'hairC',HAIRC);
+function pv(){$('#pv').innerHTML=`<rect class="chair" x="-27" y="-64" width="54" height="60" rx="12"/>${person(draft)}${desk({...draft,name:draft.name||'New hire'})}`;$('#pv').querySelector('.bod').parentNode.setAttribute('class','idle')}
+function openDlg(a,kind,slot){
+  if(!a&&agents.length>=8)return;
+  editing=a;pendingSlot=slot??null;draft=a?{...a}:newAgent(kind);
+  $('#dlgT').textContent=a?'Edit '+a.name:'Hire an agent';$('#f-save').textContent=a?'Save':'Hire';
+  $('#f-name').value=draft.name;$('#f-kind').value=draft.kind;$('#f-ins').value=draft.ins;$('#f-hair').value=draft.hair;
+  for(const n of['shirt','skin','hairC']){const r=dlg.querySelector(`input[name=${n}][value="${draft[n]}"]`);if(r)r.checked=true}
+  pv();dlg.showModal();
+}
+$('#form').addEventListener('input',e=>{
+  const t=e.target;
+  if(t.id==='f-name')draft.name=t.value;
+  if(t.id==='f-ins')draft.ins=t.value;
+  if(t.id==='f-hair')draft.hair=t.value;
+  if(t.name)draft[t.name]=t.value;
+  pv();
+});
+$('#f-kind').addEventListener('change',e=>{const k=KINDS[e.target.value],old=KINDS[draft.kind];if(!draft.ins||draft.ins===old?.ins){draft.ins=k.ins;$('#f-ins').value=k.ins}draft.kind=e.target.value;draft.role=k.role;draft.web=!!k.web;pv()});
+$('#f-cancel').onclick=()=>dlg.close();
+$('#form').addEventListener('submit',e=>{
+  e.preventDefault();draft.name=$('#f-name').value.trim()||draft.name;draft.ins=$('#f-ins').value.trim();
+  if(editing){const cur=agents.find(x=>x.id===editing.id)||editing;Object.assign(cur,draft);save(cur);paintScene();renderPanel()}
+  else{draft.slot=freeSlot(pendingSlot);draft.created=Date.now();agents.push(draft);save(draft);paintScene();select(draft.id)}
+  dlg.close();
+});
+
+/* ---------- delete with undo ---------- */
+let undoA=null,tt=null;
+function fire(a){
+  rt[a.id]?.ctrl?.abort();
+  agents=agents.filter(x=>x.id!==a.id);for(const x of agents)if(x.handoff===a.id){x.handoff=null;save(x)}
+  remove(a);delete rt[a.id];sel=null;paintScene();renderPanel();
+  undoA=a;$('#toastT').textContent=`${a.name} has left the office`;$('#toast').style.display='flex';clearTimeout(tt);tt=setTimeout(()=>$('#toast').style.display='none',7000);
+}
+$('#undo').onclick=()=>{if(!undoA)return;const a=undoA;undoA=null;a.slot=freeSlot(a.slot);agents.push(a);save(a);$('#toast').style.display='none';paintScene();select(a.id)};
+
+/* ---------- boot ---------- */
+function onDocs(list){
+  const prev=new Map(agents.map(a=>[a.id,a]));
+  agents=list.map(d=>({...d})).sort((x,y)=>(x.created||0)-(y.created||0));
+  // keep slots unique
+  const used=new Set();for(const a of agents){if(a.slot==null||used.has(a.slot)||a.slot>7)a.slot=[0,1,2,3,4,5,6,7].find(i=>!used.has(i));used.add(a.slot)}
+  ready=true;paintScene();
+  const ae=document.activeElement;
+  if(sel&&$('#steps')&&agents.some(a=>a.id===sel)&&prev.has(sel)){updDetail();renderList();updSum()}else if(!(ae&&panel.contains(ae)&&ae.tagName!=='BUTTON'))renderPanel();
+}
+function local(){offline=true;agents=lsLoad();onDocs(agents)}
+async function boot(){
+  renderPanel();
+  const use=window.claude?.use;
+  if(!use){sample=null;local();return}
+  const [d,u,s]=await Promise.all([use('db').catch(()=>null),use('user').catch(()=>null),use('sample').catch(()=>null)]);
+  sample=s;
+  if(s){try{webOK=!!(await s.limits())?.webSearch}catch{}}
+  const id=u?await u.id().catch(()=>null):null;
+  if(!d||!id){local();return}
+  col=d.collection('data/users/'+id);
+  const timer=setTimeout(()=>{loadNote="Can't reach your saved agents yet.";if(!ready)renderPanel()},10000);
+  col.onSnapshot(snap=>{
+    if(!snap.metadata.fromCache){clearTimeout(timer);if(loadNote.startsWith("Can't"))loadNote=''}
+    else if(snap.empty&&!ready)return;
+    onDocs(snap.docs.map(x=>({...x.data(),id:x.id})));
+  },()=>{clearTimeout(timer);col=null;local()});
+}
+paintScene();boot();
+}
+</script>
+</body>
+</html>
