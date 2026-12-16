@@ -89,6 +89,8 @@ struct Rt {
     err: String,
     finished: bool,
     pending: Option<Start>,
+    /// Until this time, a newly hired agent says hello.
+    hello: f64,
 }
 
 impl Default for Rt {
@@ -112,6 +114,7 @@ impl Default for Rt {
             err: String::new(),
             finished: false,
             pending: None,
+            hello: 0.0,
         }
     }
 }
@@ -242,6 +245,21 @@ impl App {
             next_fidget: 4.0,
             logo,
         };
+        // Older versions had one model and effort for everyone; agents now carry their own.
+        let (dm, de) = (app.store.settings.model.clone(), app.store.settings.effort.clone());
+        for a in app.store.agents.iter_mut() {
+            if a.model.trim().is_empty() {
+                a.model = dm.clone();
+            }
+            if a.effort.trim().is_empty() {
+                a.effort = de.clone();
+            }
+        }
+        // Older versions saved the full path, which shows the account name on screen.
+        let d = app.store.settings.skills_dir.trim().to_string();
+        if !d.is_empty() {
+            app.store.settings.skills_dir = data::short_path(&data::expand_path(&d));
+        }
         if app.store.settings.skills_dir.is_empty() {
             if let Some(d) = data::guess_dir() {
                 app.store.settings.skills_dir = d;
@@ -265,7 +283,7 @@ impl App {
             "Built-in catalog: skill descriptions only. Point Settings at your Arcane-Index skills folder to give agents the full skill text.".into()
         } else {
             match data::load_dir(&dir, &mut self.skills) {
-                Ok(n) => format!("Loaded the full text of {n} skills from {dir}"),
+                Ok(n) => format!("Loaded the full text of {n} skills from {}", data::short_path(&data::expand_path(&dir))),
                 Err(e) => format!("{e}. Using the built-in catalog (descriptions only)."),
             }
         };
@@ -374,6 +392,8 @@ impl App {
             web: k.web,
             skills: k.skills.iter().filter(|s| self.skill(s).is_some()).map(|s| s.to_string()).collect(),
             created: data::now_secs(),
+            model: self.store.settings.model.clone(),
+            effort: self.store.settings.effort.clone(),
             ..Default::default()
         }
     }
@@ -382,6 +402,44 @@ impl App {
         let id = a.id.clone();
         self.store.agents.push(a);
         id
+    }
+
+    /// A manager hires a teammate into a free desk in their office. The new hire walks in
+    /// from the meeting room. Returns the new agent's id and name.
+    fn hire_for(&mut self, mgr: &Agent, name: &str, role: &str, now: f64) -> Option<(String, String)> {
+        let slot = self.free_slot(&mgr.office, None)?;
+        let k = data::kind_for_role(role);
+        let mut a = self.new_agent(k.key);
+        let nm = name.trim();
+        if !nm.is_empty() && nm.chars().count() <= 24 && !self.store.agents.iter().any(|x| x.name.eq_ignore_ascii_case(nm)) {
+            a.name = nm.to_string();
+        }
+        if k.key == "custom" {
+            let r: String = role.trim().chars().take(30).collect();
+            let mut c = r.chars();
+            a.role = c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_else(|| "Generalist".into());
+            a.ins = format!("You are the team's {}. Do the work you are given carefully and clearly, from that point of view.", a.role.to_lowercase());
+        }
+        a.office = mgr.office.clone();
+        a.slot = slot;
+        a.model = mgr.model.clone();
+        a.effort = mgr.effort.clone();
+        let (id, nm) = (a.id.clone(), a.name.clone());
+        self.store.agents.push(a);
+        // several hires at once leave the meeting room one after another, side by side
+        let before = self.store.agents.iter().filter(|x| x.office == mgr.office && self.rt.get(&x.id).map(|r| r.hello > now).unwrap_or(false)).count();
+        let rt = self.rt.entry(id.clone()).or_default();
+        rt.on_break = true;
+        rt.set_place(slot, Some(Place::Meeting), ((slot % 4) as f32 - 1.5) * 14.0);
+        rt.phase = Phase::WalkBack;
+        rt.t0 = now + before as f64 * 0.9;
+        rt.hello = rt.t0 + rt.walk + 2.5;
+        self.dirty = true;
+        Some((id, nm))
+    }
+
+    fn free_desks(&self, office: &str) -> usize {
+        8usize.saturating_sub(self.crew(office).len())
     }
 
     fn starter_crew(&mut self) {
@@ -474,19 +532,34 @@ impl App {
         }
         if Self::is_manager(a) {
             let team: Vec<&Agent> = self.reach(&a.office).into_iter().filter(|t| t.id != a.id && !Self::is_manager(t)).collect();
+            let free = self.free_desks(&a.office);
+            let can_hire = !a.no_hire && free > 0;
             if team.is_empty() {
-                s.push_str("\nYour office has no other agents yet, so plan the work and note who you would need to hire.\n");
+                s.push_str("\nYour office has no other agents yet.\n");
             } else {
-                s.push_str("\nYour team in this office:\n");
+                s.push_str("\nYour team:\n");
                 for t in &team {
                     let feeds = t.handoff.as_ref().and_then(|h| self.agent(h)).map(|h| format!(" When done, their work passes to {} automatically.", h.name)).unwrap_or_default();
                     let wh = if t.office != a.office { format!(", in {}", self.office_name(&t.office)) } else { String::new() };
                     s.push_str(&format!("- {} ({}{}): {}{}\n", t.name, t.role, wh, t.ins, feeds));
                 }
-                if !chat {
-                    if !linked.is_empty() {
-                        s.push_str("\nPeople in connected offices are listed too. Assign them work only when it belongs to their office's aspect; their own manager may also be planning, so keep it complementary.\n");
-                    }
+            }
+            if !chat {
+                if !team.is_empty() && !linked.is_empty() {
+                    s.push_str("\nPeople in connected offices are listed too. Assign them work only when it belongs to their office's aspect; their own manager may also be planning, so keep it complementary.\n");
+                }
+                if can_hire {
+                    let roles: Vec<&str> = data::KINDS.iter().filter(|k| k.key != "manager" && k.key != "custom").map(|k| k.role).collect();
+                    s.push_str(&format!(
+                        "\nYou may hire new teammates when the project needs a role nobody on the team covers. Your office has {free} free desk{}; hire at most {} this time, and don't hire for work the team can already do. For each hire, add a line in exactly this form:\nHIRE Name: Role\nUse a short first name nobody on the team has. Roles that come with ready instructions: {}. Any other role title works too. Then give each new hire work with an ASSIGN line, like anyone else.\n",
+                        if free == 1 { "" } else { "s" },
+                        free.min(3),
+                        roles.join(", ")
+                    ));
+                } else if team.is_empty() {
+                    s.push_str("\nYou can't hire right now, so write the plan and say who the office would need.\n");
+                }
+                if !team.is_empty() || can_hire {
                     s.push_str("\nWrite a short plan in plain text. Then end with one line for each teammate you are giving work to, in exactly this form:\nASSIGN Name: what they should do, in one or two sentences\nA teammate who receives work from another teammate gets it automatically; you can still ASSIGN them a line, and it becomes their instructions for when that work arrives.\n");
                 }
             }
@@ -533,6 +606,14 @@ impl App {
                 a.name,
                 if task.is_empty() { "the office project" } else { task }
             );
+            if team.is_empty() && !a.no_hire && self.free_desks(&a.office) >= 2 {
+                let mut free = NAMES.iter().filter(|n| !self.store.agents.iter().any(|x| x.name == **n));
+                if let (Some(r), Some(w)) = (free.next(), free.next()) {
+                    s.push_str(&format!(
+                        "\nThe office has nobody to do the work yet, so I'm hiring.\nHIRE {r}: Researcher\nHIRE {w}: Writer\nASSIGN {r}: Gather the key facts for the project.\nASSIGN {w}: Draft the piece from the brief."
+                    ));
+                }
+            }
             for t in team {
                 s.push_str(&format!("\nASSIGN {}: Do the {} part of the project.", t.name, t.role.to_lowercase()));
             }
@@ -593,8 +674,8 @@ impl App {
         let req = Req {
             run,
             key,
-            model: self.store.settings.model.trim().to_string(),
-            effort: self.store.settings.effort.clone(),
+            model: if a.model.trim().is_empty() { self.store.settings.model.trim().to_string() } else { a.model.trim().to_string() },
+            effort: if a.effort.trim().is_empty() { self.store.settings.effort.clone() } else { a.effort.clone() },
             system: self.system_for(&a, s.chat),
             messages,
             web: a.web && !s.chat,
@@ -808,9 +889,24 @@ impl App {
         }
         let col = scene::rgb(a.shirt);
         if Self::is_manager(&a) {
+            let (text, hires) = data::parse_hires(&text);
+            // requested name -> the name the new hire actually got (taken names are replaced)
+            let mut alias: Vec<(String, String)> = vec![];
+            if !a.no_hire {
+                for (name, role) in hires.into_iter().take(3) {
+                    if let Some((_, got)) = self.hire_for(&a, &name, &role, now) {
+                        alias.push((name, got));
+                    }
+                }
+            }
             let team: Vec<Agent> = self.reach(&a.office).into_iter().filter(|t| t.id != a.id && !Self::is_manager(t)).cloned().collect();
-            let names: Vec<String> = team.iter().map(|t| t.name.clone()).collect();
+            let mut names: Vec<String> = team.iter().map(|t| t.name.clone()).collect();
+            names.extend(alias.iter().filter(|(asked, got)| asked != got).map(|(asked, _)| asked.clone()));
             let (plan, assigned) = data::parse_assignments(&text, &names);
+            let assigned: Vec<(String, String)> = assigned
+                .into_iter()
+                .map(|(n, w)| (alias.iter().find(|(asked, got)| asked != got && asked.eq_ignore_ascii_case(&n)).map(|x| x.1.clone()).unwrap_or(n), w))
+                .collect();
             if !assigned.is_empty() {
                 let payload = From { name: a.name.clone(), role: a.role.clone(), text: plan, assign: true };
                 let mut n = 0.0;
@@ -891,6 +987,7 @@ impl App {
                 };
                 let words = rt.map(|r| r.text.split_whitespace().count()).unwrap_or(0);
                 let bubble = match (phase, rt) {
+                    (_, Some(r)) if now < r.hello => Some(format!("Hi! I'm the new {}", a.role.to_lowercase())),
                     (Phase::AtSpot, Some(_)) if on_break => place.map(|p| p.label().to_string()),
                     (Phase::WalkBack, Some(r)) if on_break && r.pending.is_some() => Some("Back to work!".into()),
                     (_, Some(r)) if r.busy => Some(match phase {
@@ -1337,6 +1434,9 @@ impl App {
             ui.vertical(|ui| {
                 ui.label(RichText::new(&a.name).font(scene::bold(20.0)).color(INK));
                 ui.label(RichText::new(&a.role).color(MUTED));
+                let m = if a.model.is_empty() { self.store.settings.model.clone() } else { a.model.clone() };
+                let e = if a.effort.is_empty() { self.store.settings.effort.clone() } else { a.effort.clone() };
+                ui.label(RichText::new(format!("{} · {e} effort", data::model_name(&m))).small().color(MUTED));
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| chip(ui, &st, col));
         });
@@ -1726,7 +1826,7 @@ impl App {
                     ui.add_space(4.0);
                     let q = d.search.to_lowercase();
                     let mut add: Option<String> = None;
-                    ScrollArea::vertical().id_salt("lib").max_height(330.0).auto_shrink([false, false]).show(ui, |ui| {
+                    ScrollArea::vertical().id_salt("lib").max_height(270.0).auto_shrink([false, false]).show(ui, |ui| {
                         for s in self.skills.iter().filter(|s| {
                             d.cat.as_ref().map(|c| *c == s.cat).unwrap_or(true)
                                 && (q.is_empty() || s.name.to_lowercase().contains(&q) || s.desc.to_lowercase().contains(&q))
@@ -1799,6 +1899,29 @@ impl App {
                     }
                     ui.label(RichText::new(&self.skills_note).small().color(MUTED));
                     ui.checkbox(&mut d.draft.web, "Search the web for current facts");
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Model").font(scene::semi(14.0)));
+                        let cur = data::MODELS.iter().find(|m| m.0 == d.draft.model).map(|m| format!("{} · {}", m.1, m.2)).unwrap_or_else(|| d.draft.model.clone());
+                        egui::ComboBox::from_id_salt("dmodel").width(250.0).selected_text(cur).show_ui(ui, |ui| {
+                            for (id, name, what) in data::MODELS {
+                                ui.selectable_value(&mut d.draft.model, id.to_string(), format!("{name} · {what}"));
+                            }
+                        });
+                        ui.label(RichText::new("Effort").font(scene::semi(14.0)));
+                        egui::ComboBox::from_id_salt("deffort").width(90.0).selected_text(d.draft.effort.clone()).show_ui(ui, |ui| {
+                            for e in data::EFFORTS {
+                                ui.selectable_value(&mut d.draft.effort, e.to_string(), *e);
+                            }
+                        });
+                    });
+                    ui.label(RichText::new("Higher effort thinks longer and costs more. Medium suits most tasks.").small().color(MUTED));
+                    if d.draft.kind == "manager" {
+                        let mut can = !d.draft.no_hire;
+                        if ui.checkbox(&mut can, "Can hire teammates when the project needs a role nobody covers").changed() {
+                            d.draft.no_hire = !can;
+                        }
+                    }
                 });
             });
             ui.add_space(10.0);
@@ -1875,33 +1998,15 @@ impl App {
                 }
                 ui.label(RichText::new(format!(
                     "Create one at console.anthropic.com. It is saved in plain text in {}. Leave it empty to use the ANTHROPIC_API_KEY environment variable{}.",
-                    data::data_path().display(),
+                    data::short_path(&data::data_path()),
                     if std::env::var("ANTHROPIC_API_KEY").map(|k| !k.is_empty()).unwrap_or(false) { " (found)" } else { " (not set)" }
                 )).small().color(MUTED));
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.label("Model");
-                    egui::ComboBox::from_id_salt("model").width(220.0).selected_text(s.model.clone()).show_ui(ui, |ui| {
-                        for m in ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"] {
-                            if ui.selectable_value(&mut s.model, m.to_string(), m).changed() {
-                                self.dirty = true;
-                            }
-                        }
-                    });
-                    ui.label("Effort");
-                    egui::ComboBox::from_id_salt("effort").selected_text(s.effort.clone()).show_ui(ui, |ui| {
-                        for e in ["low", "medium", "high", "xhigh", "max"] {
-                            if ui.selectable_value(&mut s.effort, e.to_string(), e).changed() {
-                                self.dirty = true;
-                            }
-                        }
-                    });
-                });
-                ui.label(RichText::new("Higher effort thinks longer and costs more. Medium suits most tasks.").small().color(MUTED));
+                ui.add_space(4.0);
+                ui.label(RichText::new("Each agent has its own model and effort: choose them when you hire or edit an agent.").small().color(MUTED));
                 ui.add_space(8.0);
                 ui.label(RichText::new("Arcane-Index skills folder").font(scene::semi(14.0)));
                 ui.horizontal(|ui| {
-                    if ui.add(TextEdit::singleline(&mut s.skills_dir).desired_width(330.0).hint_text("C:\\Users\\you\\Arcane-Index\\skills")).changed() {
+                    if ui.add(TextEdit::singleline(&mut s.skills_dir).desired_width(330.0).hint_text("~\\Arcane-Index\\skills")).changed() {
                         self.dirty = true;
                     }
                     if ui.button("Load").clicked() {
