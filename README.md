@@ -206,4 +206,7 @@ rustup target add x86_64-pc-windows-gnu
 cargo build --release --target x86_64-pc-windows-gnu
 ```
 
-Font: Inter, under the SIL Open Font License (see `assets/`).
+## License
+
+Agent Studio is released under the [MIT License](LICENSE). The bundled Inter font is under the
+SIL Open Font License (see `assets/OFL-Inter.txt`).
