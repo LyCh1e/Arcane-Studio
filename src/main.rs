@@ -216,6 +216,8 @@ struct App {
     msg_to: MsgTo,
     msg_text: String,
     msg_open: bool,
+    /// Put the cursor in the message box on the next frame.
+    msg_focus: bool,
     /// How many messages had been seen when the history was last open.
     msg_seen: usize,
     /// Test search in the server room window.
@@ -310,6 +312,7 @@ impl App {
             msg_to: MsgTo::All,
             msg_text: String::new(),
             msg_open: false,
+            msg_focus: false,
             msg_seen: 0,
             brain_query: String::new(),
             chat_input: String::new(),
@@ -1340,6 +1343,8 @@ impl App {
             ui.add_space(4.0);
         }
         ui.horizontal(|ui| {
+            let (ir, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
+            chat_icon(ui.painter(), ir.center(), 19.0, PRIMARY, Color32::WHITE);
             ui.label(RichText::new("Message").font(scene::semi(14.0)).color(INK));
             // keep the target valid when offices or agents go away
             let valid = match &self.msg_to {
@@ -1377,6 +1382,10 @@ impl App {
                 MsgTo::Agent(a) => format!("Send a task to {}", self.agent(a).map(|a| a.name.clone()).unwrap_or_default()),
             };
             let r = ui.add(TextEdit::singleline(&mut self.msg_text).desired_width((ui.available_width() - right).max(160.0)).hint_text(hint));
+            if self.msg_focus {
+                r.request_focus();
+                self.msg_focus = false;
+            }
             let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             let send = ui.add_enabled(!self.msg_text.trim().is_empty(), primary_btn("Send")).clicked();
             if enter || send {
@@ -1639,6 +1648,11 @@ impl App {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.add(soft_btn("Settings", MUTED)).clicked() {
                     self.settings_open = true;
+                }
+                let unread = self.store.messages.len().saturating_sub(self.msg_seen);
+                if chat_button(ui, if self.msg_open { 0 } else { unread }, self.msg_open).clicked() {
+                    self.msg_open = !self.msg_open;
+                    self.msg_focus = self.msg_open;
                 }
                 let n = self.crew(&self.office).len();
                 if n <= 4 && ui.add(soft_btn("Starter crew", PRIMARY)).on_hover_text("A manager, researcher, writer and editor, wired to work together").clicked() {
@@ -3073,6 +3087,46 @@ fn primary_btn(t: &str) -> egui::Button<'static> {
         .stroke(Stroke::NONE)
         .corner_radius(8)
         .min_size(vec2(0.0, 34.0))
+}
+
+/// A speech bubble with three dots, drawn so it shows on every computer (no emoji font needed).
+fn chat_icon(p: &egui::Painter, c: egui::Pos2, size: f32, col: Color32, fill: Color32) {
+    let w = size;
+    let h = size * 0.74;
+    let body = egui::Rect::from_center_size(c - vec2(0.0, size * 0.08), vec2(w, h));
+    let tail = vec![pos2(body.left() + w * 0.2, body.bottom() - 1.0), pos2(body.left() + w * 0.44, body.bottom() - 1.0), pos2(body.left() + w * 0.16, body.bottom() + size * 0.24)];
+    p.add(egui::Shape::convex_polygon(tail, fill, Stroke::new(size * 0.09, col)));
+    p.rect(body, size * 0.26, fill, Stroke::new(size * 0.09, col), StrokeKind::Middle);
+    // cover the tail's top edge so bubble and tail read as one shape
+    p.line_segment([pos2(body.left() + w * 0.2 + 1.5, body.bottom()), pos2(body.left() + w * 0.44 - 1.5, body.bottom())], Stroke::new(size * 0.1, fill));
+    for i in -1..=1 {
+        p.circle_filled(body.center() + vec2(i as f32 * w * 0.24, 0.0), size * 0.075, col);
+    }
+}
+
+/// The top bar's Messages button: a chat bubble, the word, and a badge for new replies.
+fn chat_button(ui: &mut egui::Ui, unread: usize, open: bool) -> egui::Response {
+    let font = scene::semi(14.0);
+    let g = ui.painter().layout_no_wrap("Messages".into(), font, PRIMARY);
+    let size = vec2(g.size().x + 50.0, 34.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let hover = resp.hovered();
+    let fill = if open { scene::light(PRIMARY, 0.78) } else if hover { scene::light(PRIMARY, 0.84) } else { scene::light(PRIMARY, 0.9) };
+    ui.painter().rect(rect, 8.0, fill, Stroke::new(1.0, scene::light(PRIMARY, 0.65)), StrokeKind::Inside);
+    chat_icon(ui.painter(), pos2(rect.left() + 20.0, rect.center().y + 1.0), 18.0, PRIMARY, Color32::WHITE);
+    ui.painter().galley(pos2(rect.left() + 36.0, rect.center().y - g.size().y / 2.0), g, PRIMARY);
+    if unread > 0 {
+        let c = pos2(rect.right() - 2.0, rect.top() + 2.0);
+        let t = if unread > 9 { "9+".to_string() } else { unread.to_string() };
+        let bg = ui.painter().layout_no_wrap(t, scene::bold(11.0), Color32::WHITE);
+        let r = egui::Rect::from_center_size(c, vec2((bg.size().x + 10.0).max(18.0), 18.0));
+        ui.painter().rect_filled(r, 9.0, scene::CORAL);
+        ui.painter().galley(r.center() - bg.size() / 2.0, bg, Color32::WHITE);
+    }
+    if hover {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.on_hover_text("Send a task to one office, one agent or all offices at once")
 }
 
 fn soft_btn(t: &str, c: Color32) -> egui::Button<'static> {

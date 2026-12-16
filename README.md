@@ -194,8 +194,9 @@ connected offices** shows their newest results; click one to jump there.
 
 ### 9. Message every office
 
-The **Message** bar runs along the bottom of the window. Pick who it goes to, type the task and
-press Enter or **Send**:
+The **Message** bar runs along the bottom of the window. Click **Messages** (the chat bubble
+in the top bar) or click in the bar, pick who it goes to, type the task and press Enter or
+**Send**:
 
 - **All offices**: every office gets it.
 - **One office**: just that office.
@@ -206,7 +207,8 @@ each teammate their part. In an office **without a manager**, every agent there 
 and does the part that fits their role. Agents that are busy pick it up when they finish.
 
 Replies appear in the bar as each agent finishes; managers reply with their plan. **Open** next
-to a reply jumps to that agent's full result. **History** shows or hides the conversation, and
+to a reply jumps to that agent's full result. While the history is hidden, a red badge on the
+Messages button counts new replies. **History** shows or hides the conversation, and
 the message history is kept between sessions.
 
 ### 10. Second brain (server room)
