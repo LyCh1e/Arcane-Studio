@@ -8,8 +8,13 @@ Agents can run on Claude, GPT, Gemini, Grok or a local Ollama model.
 ## What it does
 
 - **A small office for your agents.** Each office has a work area with 8 desks, a glass meeting
-  room, a recreation area (arcade, ping pong, coffee bar) and a rest area (sofa, bookshelf,
-  beanbags). Agents walk between them as they work and take breaks when they're idle.
+  room, a recreation area (arcade, ping pong, coffee bar), a rest area (sofa, bookshelf,
+  beanbags) and a server room. Agents walk between them as they work and take breaks when
+  they're idle.
+- **Message every office at once.** The message bar at the bottom sends a task to one office,
+  one agent or all offices. Managers plan and hand out the work, and replies come back in the bar.
+- **A second brain in the server room.** Connect your notes (an Obsidian vault or any folder of
+  Markdown files). Agents look up the notes that match their task and say which ones they used.
 - **Agents with roles, skills and their own model.** Hire researchers, writers, editors,
   coders, designers and more. Give each instructions, skills from your own library, and a
   provider and model.
@@ -25,7 +30,8 @@ Agents can run on Claude, GPT, Gemini, Grok or a local Ollama model.
 ### 1. Install and start
 
 Download `AgentStudio-windows.zip`, unzip it, and double-click `agent-studio.exe`. Nothing else
-to install.
+to install. Your **Skills** and **Outputs** folders are created right next to the program, in the
+folder you unzipped, so they're easy to find.
 
 Windows may show a SmartScreen warning because the file isn't signed. Click **More info**, then
 **Run anyway**.
@@ -149,6 +155,8 @@ Select an agent by clicking its desk or its card in the Team tab.
 - **Hand-offs.** "When done, pass the result to" sends the finished work to a teammate, who
   starts on it automatically. A paper plane flies between their desks.
 - **Chat tab.** Talk to the agent about its work. Chats don't produce output files.
+- **Message bar.** To give work to many agents at once, use the bar at the bottom of the window
+  (see [Message every office](#9-message-every-office)).
 
 The status chip shows what the agent is doing, such as Reading, Thinking, Writing, On a break
 or Done. **Needs attention** means something went wrong; the reason is in the result box.
@@ -184,7 +192,44 @@ other offices under **Connected offices**. Connected offices:
 **Kick off all connected offices** starts every connected manager at once. **Latest from
 connected offices** shows their newest results; click one to jump there.
 
-### 9. Outputs
+### 9. Message every office
+
+The **Message** bar runs along the bottom of the window. Pick who it goes to, type the task and
+press Enter or **Send**:
+
+- **All offices**: every office gets it.
+- **One office**: just that office.
+- **One agent**: just that agent, like pressing Start work in its Task tab.
+
+In an office with a **manager**, the message goes to the manager, who plans the work and hands
+each teammate their part. In an office **without a manager**, every agent there gets the message
+and does the part that fits their role. Agents that are busy pick it up when they finish.
+
+Replies appear in the bar as each agent finishes; managers reply with their plan. **Open** next
+to a reply jumps to that agent's full result. **History** shows or hides the conversation, and
+the message history is kept between sessions.
+
+### 10. Second brain (server room)
+
+The server room is on the right of every office. Click it to connect a **second brain**: a
+folder of your notes, such as an Obsidian vault, a Logseq graph, or any folder of Markdown
+(`.md`) or text files.
+
+1. Click the server room, then **Connect a folder** and pick your notes folder.
+2. The app reads the notes (hidden folders such as `.obsidian` and `.git` are skipped). The
+   server lights turn green and the room shows how many notes it found.
+3. From then on, before each task an agent walks to the server room console, finds the notes
+   that best match the task and uses them in its work. The notes it used are listed under the
+   result as **Note: ...**; click one to read it.
+
+Use **Try a search** in the server room to see which notes an agent would pick for a task.
+**Read again** picks up notes you've added or changed. To keep one agent out of your notes,
+untick **Look things up in the second brain** in its settings.
+
+Your notes are only read, never changed, and stay on your computer. The parts an agent uses are
+sent to its provider along with the task.
+
+### 11. Outputs
 
 Every finished task is saved as a file. Code blocks in a reply (HTML, Python and so on) are also
 saved as their own files with the right extension.
@@ -219,9 +264,19 @@ Open the **Outputs** tab to see them, newest first. Click one to read it in the 
 | What | Where |
 | --- | --- |
 | Offices, agents, results, chats, settings and keys | `%APPDATA%\AgentStudio\state.json` |
-| Skill library | `%APPDATA%\AgentStudio\Skills` |
-| Outputs | `Documents\Agent Studio\Outputs` |
+| Skill library | `Skills`, next to `agent-studio.exe` |
+| Outputs | `Outputs`, next to `agent-studio.exe` |
 | Folder the subscription tools run in | `%APPDATA%\AgentStudio\Workspace` |
+
+Skills and Outputs sit next to the program so they're easy to find. If you build from source,
+they're in the project folder instead. If the program's folder can't be written to (for example
+under Program Files), they fall back to `%APPDATA%\AgentStudio\Skills` and
+`Documents\Agent Studio\Outputs`. Your settings and keys stay in `%APPDATA%`, so the program's
+folder holds nothing secret.
+
+The first time a new version starts, it copies your skills and outputs from the old folders
+(`%APPDATA%\AgentStudio\Skills` and `Documents\Agent Studio\Outputs`) to the new ones. The
+old folders are left alone; delete them once you've checked everything moved.
 
 Data from earlier versions still loads: agents keep their work, and agents from before offices
 existed move into HQ.

@@ -212,6 +212,24 @@ pub struct Store {
     pub offices: Vec<Office>,
     pub agents: Vec<Agent>,
     pub settings: Settings,
+    /// The message bar's history: what you sent and what came back.
+    pub messages: Vec<Post>,
+}
+
+/// One line in the message bar.
+#[derive(Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct Post {
+    pub at: u64,
+    /// True for messages you sent.
+    pub user: bool,
+    /// Agent id of the sender; empty for you.
+    pub agent: String,
+    pub from: String,
+    /// Who it went to, such as "All offices" or "HQ".
+    pub to: String,
+    pub text: String,
+    pub err: bool,
 }
 
 pub const SHIRTS: [[u8; 3]; 8] = [

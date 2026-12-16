@@ -68,6 +68,16 @@ struct Start {
     from: Option<From>,
     depth: u8,
     chat: bool,
+    /// Started from the message bar: the result is posted back there.
+    msg: bool,
+}
+
+/// Who a message from the message bar goes to.
+#[derive(Clone, PartialEq)]
+enum MsgTo {
+    All,
+    Office(String),
+    Agent(String),
 }
 
 struct Rt {
@@ -91,6 +101,8 @@ struct Rt {
     pending: Option<Start>,
     /// Until this time, a newly hired agent says hello.
     hello: f64,
+    /// Post the result to the message bar.
+    msg: bool,
 }
 
 impl Default for Rt {
@@ -115,6 +127,7 @@ impl Default for Rt {
             finished: false,
             pending: None,
             hello: 0.0,
+            msg: false,
         }
     }
 }
@@ -140,6 +153,7 @@ struct Flight {
     payload: From,
     task: Option<String>,
     depth: u8,
+    msg: bool,
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -199,6 +213,11 @@ struct App {
     brain_rx: Option<Receiver<(String, Result<data::Brain, String>)>>,
     brain_note: String,
     server_open: bool,
+    msg_to: MsgTo,
+    msg_text: String,
+    msg_open: bool,
+    /// How many messages had been seen when the history was last open.
+    msg_seen: usize,
     /// Test search in the server room window.
     brain_query: String,
     chat_input: String,
@@ -288,6 +307,10 @@ impl App {
             brain_rx: None,
             brain_note: String::new(),
             server_open: false,
+            msg_to: MsgTo::All,
+            msg_text: String::new(),
+            msg_open: false,
+            msg_seen: 0,
             brain_query: String::new(),
             chat_input: String::new(),
             deleted: None,
@@ -306,6 +329,7 @@ impl App {
             }
         }
         // Skills and Outputs now live next to the program; bring over what was in the old folders
+        app.msg_seen = app.store.messages.len();
         let moved = data::move_to_app_home();
         if moved > 0 {
             app.toast = Some((format!("Copied {moved} file{} into {} and {}.", if moved == 1 { "" } else { "s" }, data::short_path(&data::skills_dir()), data::short_path(&data::outputs_dir())), f64::NAN));
@@ -870,6 +894,7 @@ impl App {
             cancel,
             from: s.from.map(|f| f.name),
             depth: s.depth,
+            msg: s.msg,
             ..Default::default()
         };
         if !s.chat {
@@ -985,16 +1010,16 @@ impl App {
         let mut landed = vec![];
         self.flights.retain(|f| {
             if now - f.t0 >= 1.5 {
-                landed.push((f.to_id.clone(), f.payload.clone(), f.task.clone(), f.depth));
+                landed.push((f.to_id.clone(), f.payload.clone(), f.task.clone(), f.depth, f.msg));
                 false
             } else {
                 true
             }
         });
-        for (to, payload, task, depth) in landed {
+        for (to, payload, task, depth, msg) in landed {
             let task = task.unwrap_or_else(|| self.agent(&to).map(|a| a.task.clone()).unwrap_or_default());
             let busy = self.rt.get(&to).map(|r| r.busy).unwrap_or(false);
-            let s = Start { task, from: Some(payload), depth, chat: false };
+            let s = Start { task, from: Some(payload), depth, chat: false, msg };
             if busy {
                 self.rt.entry(to).or_default().pending = Some(s);
             } else {
@@ -1063,11 +1088,15 @@ impl App {
         rt.t0 = now;
         let chat = rt.chat;
         let depth = rt.depth;
+        let msg = rt.msg;
         let o = match result {
             Ok(o) => o,
             Err(e) => {
                 rt.phase = Phase::Error;
-                rt.err = e;
+                rt.err = e.clone();
+                if msg && e != "Stopped." {
+                    self.post_reply(id, format!("Couldn't finish: {e}"), true);
+                }
                 return;
             }
         };
@@ -1083,6 +1112,14 @@ impl App {
         }
         a.out = o.text;
         a.out_at = Some(data::now_secs());
+        if msg {
+            let mgr = Self::is_manager(a);
+            let names: Vec<String> = self.store.agents.iter().map(|x| x.name.clone()).collect();
+            // a manager's reply: the plan, without the HIRE and ASSIGN lines
+            let reply = if mgr { data::parse_assignments(&data::parse_hires(&text).0, &names).0 } else { text.clone() };
+            self.post_reply(id, reply, false);
+        }
+        let Some(a) = self.agent_mut(id) else { return };
         a.sources = o.sources;
         a.demo = o.demo;
         let a = a.clone();
@@ -1145,6 +1182,7 @@ impl App {
                             payload: payload.clone(),
                             task: Some(work),
                             depth: depth + 1,
+                            msg,
                         });
                         n += 1.0;
                     }
@@ -1156,9 +1194,205 @@ impl App {
             let reach: Vec<String> = self.reach(&a.office).iter().map(|x| x.id.clone()).collect();
             if let Some(t) = self.agent(&to).filter(|t| reach.contains(&t.id)) {
                 let payload = From { name: a.name.clone(), role: a.role.clone(), text, assign: false };
-                self.flights.push(Flight { from_office: a.office.clone(), to_office: t.office.clone(), to_id: to.clone(), from_slot: a.slot, to_slot: t.slot, t0: now + 0.6, col, payload, task: None, depth: depth + 1 });
+                self.flights.push(Flight { from_office: a.office.clone(), to_office: t.office.clone(), to_id: to.clone(), from_slot: a.slot, to_slot: t.slot, t0: now + 0.6, col, payload, task: None, depth: depth + 1, msg });
             }
         }
+    }
+
+    // ---------- message bar ----------
+
+    fn post_reply(&mut self, id: &str, text: String, err: bool) {
+        let Some(a) = self.agent(id) else { return };
+        let post = data::Post { at: data::now_secs(), user: false, agent: a.id.clone(), from: a.name.clone(), to: self.office_name(&a.office), text, err };
+        self.push_post(post);
+    }
+
+    fn push_post(&mut self, p: data::Post) {
+        self.store.messages.push(p);
+        let n = self.store.messages.len();
+        if n > 300 {
+            self.store.messages.drain(..n - 300);
+            self.msg_seen = self.msg_seen.saturating_sub(n - 300);
+        }
+        self.dirty = true;
+    }
+
+    fn msg_label(&self, to: &MsgTo) -> String {
+        match to {
+            MsgTo::All => "All offices".into(),
+            MsgTo::Office(o) => self.office_name(o),
+            MsgTo::Agent(a) => self.agent(a).map(|a| format!("{} ({})", a.name, self.office_name(&a.office))).unwrap_or_else(|| "Nobody".into()),
+        }
+    }
+
+    /// Sends a task from the message bar. An office with a manager gets it through the manager,
+    /// who plans and hands out the work; in an office without one, every agent gets it.
+    fn send_message(&mut self, ctx: &egui::Context, now: f64) {
+        let text = self.msg_text.trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        let to = self.msg_to.clone();
+        let offices: Vec<String> = match &to {
+            MsgTo::All => self.store.offices.iter().map(|o| o.id.clone()).collect(),
+            MsgTo::Office(o) => vec![o.clone()],
+            MsgTo::Agent(_) => vec![],
+        };
+        let mut starts: Vec<(String, String)> = vec![];
+        let mut via: Vec<String> = vec![];
+        let mut empty: Vec<String> = vec![];
+        if let MsgTo::Agent(id) = &to {
+            if let Some(a) = self.agent(id) {
+                starts.push((a.id.clone(), text.clone()));
+            }
+        }
+        for o in &offices {
+            let crew: Vec<Agent> = self.crew(o).into_iter().cloned().collect();
+            if crew.is_empty() {
+                empty.push(self.office_name(o));
+                continue;
+            }
+            match crew.iter().find(|a| Self::is_manager(a)) {
+                Some(m) => {
+                    starts.push((m.id.clone(), text.clone()));
+                    via.push(format!("{} via {}", self.office_name(o), m.name));
+                }
+                None => {
+                    for a in &crew {
+                        let part = format!("{text}\n\n(This message went to everyone in {}. Do the part that fits your role as {}.)", self.office_name(o), a.role);
+                        starts.push((a.id.clone(), part));
+                    }
+                    via.push(format!("{} ({} agents)", self.office_name(o), crew.len()));
+                }
+            }
+        }
+        let mut label = self.msg_label(&to);
+        match to {
+            MsgTo::Office(_) if !via.is_empty() => label = via.join(", "),
+            MsgTo::All if !via.is_empty() => label = format!("{label}: {}", via.join(", ")),
+            _ => {}
+        }
+        self.push_post(data::Post { at: data::now_secs(), user: true, agent: String::new(), from: "You".into(), to: label, text: text.clone(), err: false });
+        if !empty.is_empty() {
+            let note = format!("{} {} no agents yet, so nobody there got it.", empty.join(", "), if empty.len() == 1 { "has" } else { "have" });
+            self.push_post(data::Post { at: data::now_secs(), from: "Agent Studio".into(), text: note, err: true, ..Default::default() });
+        }
+        for (id, task) in starts {
+            if let Some(a) = self.agent_mut(&id) {
+                a.task = text.clone();
+            }
+            let s = Start { task, from: None, depth: 0, chat: false, msg: true };
+            if self.rt.get(&id).map(|r| r.busy).unwrap_or(false) {
+                // busy agents pick it up when they finish
+                self.rt.entry(id).or_default().pending = Some(s);
+            } else {
+                self.start(ctx, now, &id, s);
+            }
+        }
+        self.msg_text.clear();
+        self.msg_open = true;
+        self.dirty = true;
+    }
+
+    fn message_bar(&mut self, ui: &mut egui::Ui, now: f64) {
+        let n = self.store.messages.len();
+        if self.msg_open {
+            self.msg_seen = n;
+            let mut jump: Option<(String, String)> = None;
+            ScrollArea::vertical().max_height(190.0).auto_shrink([false, true]).stick_to_bottom(true).show(ui, |ui| {
+                if n == 0 {
+                    ui.label(RichText::new("No messages yet. Send a task to one office or all of them, and each office's manager (or everyone, if there's no manager) gets to work. Replies show up here.").color(MUTED));
+                }
+                for p in self.store.messages.iter().rev().take(60).rev() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let col = if p.user {
+                            PRIMARY
+                        } else if p.err {
+                            RED
+                        } else {
+                            self.agent(&p.agent).map(|a| scene::dark(scene::rgb(a.shirt), 0.15)).unwrap_or(MUTED)
+                        };
+                        ui.label(RichText::new(data::ago(p.at)).small().color(MUTED));
+                        ui.label(RichText::new(&p.from).font(scene::semi(13.0)).color(col));
+                        if !p.to.is_empty() {
+                            ui.label(RichText::new(if p.user { format!("→ {}", p.to) } else { format!("· {}", p.to) }).small().color(MUTED));
+                        }
+                        let one: String = p.text.split_whitespace().collect::<Vec<_>>().join(" ");
+                        let short: String = one.chars().take(260).collect();
+                        let more = one.chars().count() > 260;
+                        ui.label(RichText::new(format!("{short}{}", if more { "..." } else { "" })).color(if p.err { RED } else { INK }));
+                        if !p.agent.is_empty() {
+                            if let Some(a) = self.agent(&p.agent) {
+                                if ui.link(RichText::new("Open").small()).on_hover_text(format!("See {}'s full result", a.name)).clicked() {
+                                    jump = Some((a.office.clone(), a.id.clone()));
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+            if let Some((o, a)) = jump {
+                self.office = o;
+                self.side_tab = Side::Team;
+                self.select(Some(a));
+            }
+            ui.add_space(4.0);
+        }
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Message").font(scene::semi(14.0)).color(INK));
+            // keep the target valid when offices or agents go away
+            let valid = match &self.msg_to {
+                MsgTo::All => true,
+                MsgTo::Office(o) => self.store.offices.iter().any(|x| &x.id == o),
+                MsgTo::Agent(a) => self.agent(a).is_some(),
+            };
+            if !valid {
+                self.msg_to = MsgTo::All;
+            }
+            let mut to = self.msg_to.clone();
+            egui::ComboBox::from_id_salt("msgto").width(190.0).selected_text(self.msg_label(&to)).height(360.0).show_ui(ui, |ui| {
+                let all = self.store.agents.len();
+                ui.selectable_value(&mut to, MsgTo::All, format!("All offices · {all} agent{}", if all == 1 { "" } else { "s" }));
+                ui.separator();
+                for o in &self.store.offices {
+                    let crew = self.crew(&o.id);
+                    let lead = crew.iter().find(|a| Self::is_manager(a)).map(|m| format!(" · via {}", m.name)).unwrap_or_else(|| format!(" · {} agent{}", crew.len(), if crew.len() == 1 { "" } else { "s" }));
+                    ui.selectable_value(&mut to, MsgTo::Office(o.id.clone()), format!("{}{lead}", o.name));
+                }
+                if !self.store.agents.is_empty() {
+                    ui.separator();
+                    for a in &self.store.agents {
+                        ui.selectable_value(&mut to, MsgTo::Agent(a.id.clone()), format!("{} · {}, {}", a.name, a.role, self.office_name(&a.office)));
+                    }
+                }
+            });
+            self.msg_to = to;
+            let unread = n.saturating_sub(self.msg_seen);
+            let hist = if self.msg_open { "Hide history".to_string() } else if unread > 0 { format!("History ({unread} new)") } else { "History".to_string() };
+            let right = 250.0;
+            let hint = match &self.msg_to {
+                MsgTo::All => "Send a task to every office".to_string(),
+                MsgTo::Office(_) => format!("Send a task to {}", self.msg_label(&self.msg_to)),
+                MsgTo::Agent(a) => format!("Send a task to {}", self.agent(a).map(|a| a.name.clone()).unwrap_or_default()),
+            };
+            let r = ui.add(TextEdit::singleline(&mut self.msg_text).desired_width((ui.available_width() - right).max(160.0)).hint_text(hint));
+            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let send = ui.add_enabled(!self.msg_text.trim().is_empty(), primary_btn("Send")).clicked();
+            if enter || send {
+                let ctx = ui.ctx().clone();
+                self.send_message(&ctx, now);
+                r.request_focus();
+            }
+            if ui.button(hist).clicked() {
+                self.msg_open = !self.msg_open;
+            }
+            if self.msg_open && n > 0 && ui.button("Clear").on_hover_text("Clear the message history").clicked() {
+                self.store.messages.clear();
+                self.msg_seen = 0;
+                self.dirty = true;
+            }
+        });
     }
 
     // ---------- scene ----------
@@ -1697,7 +1931,7 @@ impl App {
                         }
                         if ui.button("Open folder").clicked() {
                             if let Some(b) = &self.brain {
-                                data::open_path(&b.root);
+                                let _ = data::open_path(&b.root);
                             }
                         }
                         if ui.button("Disconnect").clicked() {
@@ -1906,7 +2140,7 @@ impl App {
         if kick_all {
             let ctx = ui.ctx().clone();
             for mid in managers {
-                self.start(&ctx, now, &mid, Start { task: String::new(), from: None, depth: 0, chat: false });
+                self.start(&ctx, now, &mid, Start { task: String::new(), from: None, depth: 0, chat: false, msg: false });
             }
         }
         if let Some((o, a)) = jump {
@@ -1916,7 +2150,7 @@ impl App {
         if kick {
             if let Some((mid, _)) = manager {
                 let ctx = ui.ctx().clone();
-                self.start(&ctx, now, &mid, Start { task: String::new(), from: None, depth: 0, chat: false });
+                self.start(&ctx, now, &mid, Start { task: String::new(), from: None, depth: 0, chat: false, msg: false });
             }
         }
         if delete {
@@ -2146,7 +2380,7 @@ impl App {
                 let label = if a.out.is_empty() { if manager { "Plan and delegate" } else { "Start work" } } else { "Run again" };
                 if ui.add_enabled(!busy, primary_btn(label)).clicked() {
                     let ctx = ui.ctx().clone();
-                    self.start(&ctx, now, id, Start { task: task.clone(), from: None, depth: 0, chat: false });
+                    self.start(&ctx, now, id, Start { task: task.clone(), from: None, depth: 0, chat: false, msg: false });
                 }
                 if ui.add_enabled(running, egui::Button::new("Stop")).clicked() {
                     self.stop(id, now);
@@ -2328,7 +2562,7 @@ impl App {
             }
             self.dirty = true;
             let ctx = ui.ctx().clone();
-            self.start(&ctx, now, id, Start { task: String::new(), from: None, depth: 0, chat: true });
+            self.start(&ctx, now, id, Start { task: String::new(), from: None, depth: 0, chat: true, msg: false });
         }
     }
 
@@ -2340,6 +2574,8 @@ impl App {
         let mut save = false;
         let screen = ctx.content_rect();
         let width = (screen.width() - 60.0).min(980.0);
+        // the skill list gives up height first, so the buttons stay on short screens
+        let lib_h = (screen.height() - 650.0).clamp(90.0, 270.0);
         let modal = egui::Modal::new(Id::new("hire")).show(ctx, |ui| {
             ui.set_width(width);
             let t = if d.editing.is_some() { format!("Edit {}", d.draft.name) } else { format!("Hire an agent for {}", self.cur_office().name) };
@@ -2449,7 +2685,7 @@ impl App {
                     ui.add_space(4.0);
                     let q = d.search.to_lowercase();
                     let mut add: Option<String> = None;
-                    ScrollArea::vertical().id_salt("lib").max_height(270.0).auto_shrink([false, false]).show(ui, |ui| {
+                    ScrollArea::vertical().id_salt("lib").max_height(lib_h).auto_shrink([false, false]).show(ui, |ui| {
                         for s in self.skills.iter().filter(|s| {
                             d.cat.as_ref().map(|c| *c == s.cat).unwrap_or(true)
                                 && (q.is_empty() || s.name.to_lowercase().contains(&q) || s.desc.to_lowercase().contains(&q))
@@ -2779,6 +3015,9 @@ impl eframe::App for App {
         egui::Panel::top("top")
             .frame(Frame::new().fill(PANEL).inner_margin(Margin::symmetric(16, 10)).stroke(Stroke::new(1.0, LINE)))
             .show(ui, |ui| self.top_bar(ui, now));
+        egui::Panel::bottom("messages")
+            .frame(Frame::new().fill(PANEL).inner_margin(Margin::symmetric(16, 10)).stroke(Stroke::new(1.0, LINE)))
+            .show(ui, |ui| self.message_bar(ui, now));
         egui::Panel::right("side")
             .default_size(420.0)
             .size_range(340.0..=620.0)
