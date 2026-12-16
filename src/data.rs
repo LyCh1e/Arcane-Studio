@@ -683,26 +683,6 @@ pub fn download(p: &Path) -> std::io::Result<PathBuf> {
     Ok(dest)
 }
 
-/// Turns a `~` or `%APPDATA%` prefix back into the real folder.
-pub fn expand_path(s: &str) -> PathBuf {
-    let s = s.trim();
-    let split = |prefix: &str| -> Option<&str> {
-        let rest = s.strip_prefix(prefix)?;
-        if rest.is_empty() || rest.starts_with('/') || rest.starts_with('\\') {
-            Some(rest.trim_start_matches(['/', '\\']))
-        } else {
-            None
-        }
-    };
-    if let (Some(rest), Some(d)) = (split("%APPDATA%"), dirs::data_dir()) {
-        return if rest.is_empty() { d } else { d.join(rest) };
-    }
-    if let (Some(rest), Some(h)) = (split("~"), dirs::home_dir()) {
-        return if rest.is_empty() { h } else { h.join(rest) };
-    }
-    PathBuf::from(s)
-}
-
 pub fn load() -> Store {
     std::fs::read_to_string(data_path())
         .ok()
@@ -733,6 +713,10 @@ pub struct Skill {
     #[serde(skip)]
     pub body: Option<String>,
 }
+
+/// Tests that change where the app keeps its folders, or run programs inside them, take turns.
+#[cfg(test)]
+pub static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 // ---------------- second brain ----------------
 
@@ -1098,8 +1082,6 @@ mod tests {
         let p = home.join("Arcane-Index").join("skills");
         let short = short_path(&p);
         assert!(!short.contains(&*home.to_string_lossy()), "{short}");
-        assert_eq!(expand_path(&short), p);
-        assert_eq!(expand_path("/opt/x"), PathBuf::from("/opt/x"));
     }
 
     #[test]
@@ -1122,6 +1104,7 @@ mod tests {
 
     #[test]
     fn imports_skills() {
+        let _guard = crate::data::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = std::env::temp_dir().join(format!("as-test-{}", now_secs()));
         let src = tmp.join("src");
         std::fs::create_dir_all(src.join("pack").join("critique")).unwrap();

@@ -33,9 +33,25 @@ cargo build --release
 if errorlevel 1 goto build_failed
 
 set "EXE=%~dp0target\release\agent-studio.exe"
+
+rem ---- package a zip to share: one AgentStudio folder with the app, README and license ----
+set "ZIP=%~dp0dist\AgentStudio-windows.zip"
+set "STAGE=%~dp0dist\AgentStudio"
+if exist "%STAGE%" rmdir /s /q "%STAGE%"
+mkdir "%STAGE%"
+copy /y "%EXE%" "%STAGE%\" >nul
+copy /y "%~dp0README.md" "%STAGE%\" >nul
+copy /y "%~dp0LICENSE" "%STAGE%\LICENSE.txt" >nul
+if exist "%ZIP%" del /q "%ZIP%"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "Compress-Archive -Path '%STAGE%' -DestinationPath '%ZIP%' -Force"
+if not exist "%ZIP%" tar -a -c -f "%ZIP%" -C "%~dp0dist" AgentStudio
+rmdir /s /q "%STAGE%"
+
 echo.
 echo Done. The app is here:
 echo   %EXE%
+if exist "%ZIP%" (echo And a zip to share is here:) else (echo The zip could not be made, but the app built fine.)
+if exist "%ZIP%" echo   %ZIP%
 echo.
 if /i "%~1"=="run" goto run
 choice /c YN /m "Start Agent Studio now"

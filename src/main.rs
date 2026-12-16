@@ -1982,7 +1982,7 @@ impl App {
         let mut note: Option<String> = None;
         let screen = ctx.content_rect();
         egui::Window::new(RichText::new(&v.name).font(scene::bold(15.0)).color(INK))
-            .id(egui::Id::new("viewer"))
+            .id(egui::Id::unique("viewer"))
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
@@ -2576,7 +2576,7 @@ impl App {
         let width = (screen.width() - 60.0).min(980.0);
         // the skill list gives up height first, so the buttons stay on short screens
         let lib_h = (screen.height() - 650.0).clamp(90.0, 270.0);
-        let modal = egui::Modal::new(Id::new("hire")).show(ctx, |ui| {
+        let modal = egui::Modal::new(Id::unique("hire")).show(ctx, |ui| {
             ui.set_width(width);
             let t = if d.editing.is_some() { format!("Edit {}", d.draft.name) } else { format!("Hire an agent for {}", self.cur_office().name) };
             ui.label(RichText::new(t).font(scene::bold(20.0)).color(INK));
@@ -2692,7 +2692,7 @@ impl App {
                         }) {
                             let loaded = d.draft.skills.contains(&s.id);
                             let col = scene::cat_color(&s.cat);
-                            let r = ui.dnd_drag_source(Id::new(("skill", &s.id)), SkillDrag(s.id.clone()), |ui| {
+                            let r = ui.dnd_drag_source(Id::unique(("skill", &s.id)), SkillDrag(s.id.clone()), |ui| {
                                 Frame::new()
                                     .fill(if loaded { CARD } else { Color32::WHITE })
                                     .stroke(Stroke::new(1.0, if loaded { LINE } else { scene::light(col, 0.55) }))
@@ -2900,7 +2900,6 @@ impl App {
 
     fn settings_ui(&mut self, ctx: &egui::Context) {
         let mut open = self.settings_open;
-        let mut reload = false;
         let mut load: Option<&'static str> = None;
         let mut recheck = false;
         let notes = self.model_notes.clone();
@@ -2979,10 +2978,6 @@ impl App {
                 ui.label(RichText::new("Get keys at console.anthropic.com, platform.openai.com, aistudio.google.com and console.x.ai. Ollama runs models on your own computer and needs no key. Web search and effort work with Claude models only. Skills are managed in the Skills tab.").small().color(MUTED));
               });
             });
-        if reload {
-            self.reload_skills();
-            self.dirty = true;
-        }
         if let Some(p) = load {
             self.load_models(p, ctx);
         }
@@ -3034,14 +3029,14 @@ impl eframe::App for App {
         self.viewer_ui(&ctx);
         self.server_ui(&ctx);
         if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
-            let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("drop")));
+            let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("drop")));
             let r = ctx.content_rect();
             p.rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(45, 18, 78, 170));
             p.rect_stroke(r.shrink(14.0), 16.0, Stroke::new(3.0, scene::GOLD), egui::StrokeKind::Inside);
             p.text(r.center(), Align2::CENTER_CENTER, "Drop skills to add them to your library", scene::bold(26.0), Color32::WHITE);
         }
         if let Some((msg, _)) = &self.toast {
-            let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("toast")));
+            let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("toast")));
             let r = ctx.content_rect();
             let g = p.layout(msg.clone(), scene::semi(14.0), Color32::WHITE, 560.0);
             let br = egui::Rect::from_center_size(egui::pos2(r.center().x, r.bottom() - 60.0), g.size() + vec2(32.0, 18.0));

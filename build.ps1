@@ -50,9 +50,33 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 $exe = Join-Path $PSScriptRoot 'target\release\agent-studio.exe'
+
+# ---- package a zip to share: one AgentStudio folder with the app, README and license ----
+$dist = Join-Path $PSScriptRoot 'dist'
+$stage = Join-Path $dist 'AgentStudio'
+$zip = Join-Path $dist 'AgentStudio-windows.zip'
+$zipped = $false
+try {
+    if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+    New-Item -ItemType Directory -Path $stage -Force | Out-Null
+    Copy-Item $exe $stage
+    Copy-Item (Join-Path $PSScriptRoot 'README.md') $stage
+    Copy-Item (Join-Path $PSScriptRoot 'LICENSE') (Join-Path $stage 'LICENSE.txt')
+    Compress-Archive -Path $stage -DestinationPath $zip -Force -ErrorAction Stop
+    $zipped = $true
+} catch {
+    Write-Host "The zip could not be made ($($_.Exception.Message)), but the app built fine." -ForegroundColor Yellow
+} finally {
+    if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+}
+
 Write-Host ''
 Write-Host 'Done. The app is here:' -ForegroundColor Green
 Write-Host "  $exe"
+if ($zipped) {
+    Write-Host 'And a zip to share is here:' -ForegroundColor Green
+    Write-Host "  $zip"
+}
 Write-Host ''
 if (-not $Run) {
     $answer = Read-Host 'Start Agent Studio now? [Y/N]'

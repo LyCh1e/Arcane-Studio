@@ -285,7 +285,9 @@ existed move into HQ.
 
 On Windows, double-click **`build.bat`** in the project folder. It checks for Rust (and offers
 to install it with winget if it's missing), builds the app, tells you where the program is
-(`target\release\agent-studio.exe`), and offers to start it. Run `build.bat run` from a
+(`target\release\agent-studio.exe`), and offers to start it. It also makes
+`dist\AgentStudio-windows.zip` to share: an `AgentStudio` folder with the app, this README and
+the license. Your own skills, outputs and settings are never put in the zip. Run `build.bat run` from a
 terminal to build and start without the question.
 
 Prefer PowerShell? Run **`.\build.ps1`** from the project folder (add `-Run` to start the app

@@ -515,6 +515,7 @@ mod tests {
 
     #[test]
     fn runs_subscription_tools() {
+        let _guard = crate::data::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("as-cli-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         // Claude Code: stream-json events, then a result line; the prompt must arrive on stdin
