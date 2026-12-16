@@ -193,6 +193,14 @@ struct App {
     save_err: Option<String>,
     dialog: Option<Dialog>,
     settings_open: bool,
+    /// The second brain connected in the server room, once its notes are read.
+    brain: Option<Arc<data::Brain>>,
+    /// Notes being read in the background: (folder, result).
+    brain_rx: Option<Receiver<(String, Result<data::Brain, String>)>>,
+    brain_note: String,
+    server_open: bool,
+    /// Test search in the server room window.
+    brain_query: String,
     chat_input: String,
     deleted: Option<(Agent, f64)>,
     rng: u64,
@@ -276,6 +284,11 @@ impl App {
             save_err: None,
             dialog: None,
             settings_open: false,
+            brain: None,
+            brain_rx: None,
+            brain_note: String::new(),
+            server_open: false,
+            brain_query: String::new(),
             chat_input: String::new(),
             deleted: None,
             rng: data::now_secs() | 1,
@@ -284,7 +297,7 @@ impl App {
         };
         // Older versions had one model and effort for everyone; agents now carry their own.
         let (dm, de) = (app.store.settings.model.clone(), app.store.settings.effort.clone());
-        for a in app.store.agents.iter_mut() {
+        for a in app.store.agents.iter_mut().filter(|a| a.provider.is_empty() || a.provider == "anthropic") {
             if a.model.trim().is_empty() {
                 a.model = dm.clone();
             }
@@ -292,8 +305,36 @@ impl App {
                 a.effort = de.clone();
             }
         }
+        // Skills and Outputs now live next to the program; bring over what was in the old folders
+        let moved = data::move_to_app_home();
+        if moved > 0 {
+            app.toast = Some((format!("Copied {moved} file{} into {} and {}.", if moved == 1 { "" } else { "s" }, data::short_path(&data::skills_dir()), data::short_path(&data::outputs_dir())), f64::NAN));
+        }
         app.reload_skills();
+        let dir = app.store.settings.brain_dir.clone();
+        if !dir.trim().is_empty() {
+            app.read_brain(dir);
+        }
         app
+    }
+
+    /// Reads the second brain's notes in the background.
+    fn read_brain(&mut self, dir: String) {
+        let (tx, rx) = channel();
+        self.brain_rx = Some(rx);
+        self.brain_note = "Reading notes...".into();
+        std::thread::spawn(move || {
+            let r = data::index_brain(std::path::Path::new(&dir));
+            let _ = tx.send((dir, r));
+        });
+    }
+
+    fn uses_brain(&self, a: &Agent) -> bool {
+        self.brain.is_some() && !a.no_brain
+    }
+
+    fn brain_name(&self) -> String {
+        self.brain.as_ref().and_then(|b| b.root.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "Second brain".into())
     }
 
     fn rand(&mut self) -> f32 {
@@ -805,9 +846,15 @@ impl App {
             cancel: cancel.clone(),
             demo,
             cli: self.clis.get(provider).cloned().flatten(),
+            brain: self.brain.clone().filter(|_| self.uses_brain(&a)).map(|b| {
+                let q = if s.chat { a.chat.iter().rev().find(|m| m.user).map(|m| m.text.clone()).unwrap_or_default() } else { s.task.clone() };
+                let project = self.office_ref(&a.office).map(|o| o.project.clone()).unwrap_or_default();
+                (b, format!("{q}\n{} {project}", a.role))
+            }),
         };
         api::spawn(req, self.tx.clone(), ctx.clone());
         let place = match data::kind(&a.kind).spot {
+            _ if self.uses_brain(&a) => Some(Place::Server),
             Spot::Library => Some(Place::Library),
             Spot::Whiteboard => Some(Place::Whiteboard),
             Spot::Meeting => Some(Place::Meeting),
@@ -848,6 +895,25 @@ impl App {
     }
 
     fn tick(&mut self, ctx: &egui::Context, now: f64) {
+        if let Some(rx) = &self.brain_rx {
+            if let Ok((dir, r)) = rx.try_recv() {
+                self.brain_rx = None;
+                match r {
+                    Ok(b) => {
+                        self.brain_note = format!("Connected: {} notes.", b.notes.len());
+                        self.brain = Some(Arc::new(b));
+                        self.store.settings.brain_dir = dir;
+                        self.dirty = true;
+                    }
+                    Err(e) => {
+                        self.brain = None;
+                        self.brain_note = e;
+                    }
+                }
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(200));
+            }
+        }
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
                 Ev::Text { run, text } => {
@@ -1124,7 +1190,7 @@ impl App {
                         Some(Place::Coffee) => Act::Sip,
                         Some(Place::PingPong) | Some(Place::Arcade) => Act::Play,
                         Some(Place::Sofa) | Some(Place::Beanbag) => Act::Rest,
-                        Some(Place::Library) => Act::Research,
+                        Some(Place::Library) | Some(Place::Server) => Act::Research,
                         _ => Act::Present,
                     },
                     Phase::Thinking => Act::Think,
@@ -1145,6 +1211,7 @@ impl App {
                         Phase::WalkOut => match place {
                             Some(Place::Meeting) => "Off to the meeting room".into(),
                             Some(Place::Library) => "Off to the library".into(),
+                            Some(Place::Server) => "Off to the server room".into(),
                             _ => "Off to the whiteboard".into(),
                         },
                         Phase::WalkBack => "Back to my desk".into(),
@@ -1194,7 +1261,10 @@ impl App {
         let drop_slot = if resp.dnd_hover_payload::<SkillDrag>().is_some() { pointer.and_then(|p| scene::slot_at(&pre, p)).filter(|s| occupied(*s)) } else { None };
         let links: Vec<String> = self.linked(&office).iter().map(|o| o.name.clone()).collect();
         let name = self.cur_office().name.clone();
-        let view = scene::OfficeView { name: &name, accent: self.accent(&office), links: &links, logo: self.logo.as_ref().map(|t| t.id()) };
+        let view = scene::OfficeView { name: &name, accent: self.accent(&office), links: &links, logo: self.logo.as_ref().map(|t| t.id()),
+            brain: self.brain.as_ref().map(|b| (b.root.file_name().and_then(|n| n.to_str()).unwrap_or("Second brain"), b.notes.len())),
+            brain_loading: self.brain_rx.is_some(),
+        };
         let m = scene::draw(&ui.painter_at(rect), rect, now, &actors, &packets, drop_slot, &view);
         if let Some(payload) = resp.dnd_release_payload::<SkillDrag>() {
             if let Some(slot) = pointer.and_then(|p| scene::slot_at(&m, p)) {
@@ -1208,8 +1278,15 @@ impl App {
             }
         }
         let hover = pointer.filter(|p| rect.contains(*p)).and_then(|p| scene::slot_at(&m, p));
-        if hover.is_some() {
+        let server = pointer.filter(|p| rect.contains(*p)).map(|p| scene::in_server(&m, p)).unwrap_or(false);
+        if hover.is_some() || server {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if server {
+            resp.clone().on_hover_text(if self.brain.is_some() { "Server room: your second brain" } else { "Server room: connect a second brain" });
+        }
+        if resp.clicked() && server {
+            self.server_open = true;
         }
         if resp.clicked() {
             if let Some(slot) = hover {
@@ -1265,6 +1342,7 @@ impl App {
                     Phase::WalkOut | Phase::WalkBack => "On the move",
                     Phase::AtSpot if r.place == Some(Place::Meeting) => "Planning",
                     Phase::AtSpot if r.place == Some(Place::Library) => "Researching",
+                    Phase::AtSpot if r.place == Some(Place::Server) => "Searching notes",
                     Phase::AtSpot => "Sketching",
                     Phase::Thinking => "Thinking",
                     Phase::Typing if r.chat => "Replying",
@@ -1557,6 +1635,111 @@ impl App {
         if let Some(p) = open {
             self.view(&p);
         }
+    }
+
+    /// The server room: connect a second brain (a folder of notes) that agents look things up in.
+    fn server_ui(&mut self, ctx: &egui::Context) {
+        if !self.server_open {
+            return;
+        }
+        let mut open = true;
+        let mut pick = false;
+        let mut reread = false;
+        let mut disconnect = false;
+        let mut view: Option<std::path::PathBuf> = None;
+        egui::Window::new(RichText::new("Server room").font(scene::bold(17.0)).color(INK))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(520.0)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_width(520.0);
+                ui.label(RichText::new("Second brain").font(scene::semi(15.0)));
+                ui.label(
+                    RichText::new("Connect your notes, such as an Obsidian vault, Logseq graph, or any folder of Markdown or text files. Before each task, agents go to the server room, find the notes that match it and use them in their work. The notes used are listed under the result. Your notes stay on this computer and are only read, never changed; the parts an agent uses are sent to its provider with the task.")
+                        .small()
+                        .color(MUTED),
+                );
+                ui.add_space(8.0);
+                match &self.brain {
+                    Some(b) => {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("●").color(GREEN));
+                            ui.label(RichText::new(format!("{} · {} notes", self.brain_name(), b.notes.len())).font(scene::semi(14.0)));
+                        });
+                        ui.label(RichText::new(data::short_path(&b.root)).small().color(MUTED));
+                        let users = self.store.agents.iter().filter(|a| !a.no_brain).count();
+                        ui.label(RichText::new(format!("{users} of {} agents use it. Turn it off for an agent in its settings.", self.store.agents.len())).small().color(MUTED));
+                    }
+                    None if self.brain_rx.is_some() => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("Reading notes...");
+                        });
+                    }
+                    None => {
+                        ui.label(RichText::new("No second brain connected.").font(scene::semi(14.0)));
+                        if !self.brain_note.is_empty() {
+                            ui.label(RichText::new(&self.brain_note).small().color(RED));
+                        }
+                    }
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let label = if self.brain.is_some() { "Change folder" } else { "Connect a folder" };
+                    if ui.add_enabled(self.brain_rx.is_none(), primary_btn(label)).clicked() {
+                        pick = true;
+                    }
+                    if self.brain.is_some() {
+                        if ui.add_enabled(self.brain_rx.is_none(), egui::Button::new("Read again")).on_hover_text("Pick up notes you've added or changed").clicked() {
+                            reread = true;
+                        }
+                        if ui.button("Open folder").clicked() {
+                            if let Some(b) = &self.brain {
+                                data::open_path(&b.root);
+                            }
+                        }
+                        if ui.button("Disconnect").clicked() {
+                            disconnect = true;
+                        }
+                    }
+                });
+                if let Some(b) = self.brain.clone() {
+                    ui.add_space(10.0);
+                    ui.label(RichText::new("Try a search").font(scene::semi(14.0)));
+                    ui.add(TextEdit::singleline(&mut self.brain_query).desired_width(f32::INFINITY).hint_text("Type a task to see which notes an agent would use"));
+                    if !self.brain_query.trim().is_empty() {
+                        let hits = data::search_brain(&b, &self.brain_query, 5, 7000);
+                        if hits.is_empty() {
+                            ui.label(RichText::new("No matching notes.").small().color(MUTED));
+                        }
+                        for h in hits {
+                            if ui.link(h.title.clone()).on_hover_text(data::short_path(&h.path)).clicked() {
+                                view = Some(h.path.clone());
+                            }
+                        }
+                    }
+                }
+            });
+        if pick {
+            if let Some(dir) = rfd::FileDialog::new().set_title("Pick your second brain (a folder of notes)").pick_folder() {
+                self.read_brain(dir.to_string_lossy().to_string());
+            }
+        }
+        if reread {
+            self.read_brain(self.store.settings.brain_dir.clone());
+        }
+        if disconnect {
+            self.brain = None;
+            self.brain_note.clear();
+            self.store.settings.brain_dir.clear();
+            self.dirty = true;
+        }
+        if let Some(p) = view {
+            self.view(&p);
+        }
+        self.server_open = open;
     }
 
     fn viewer_ui(&mut self, ctx: &egui::Context) {
@@ -1999,7 +2182,16 @@ impl App {
             if !running && !a.sources.is_empty() {
                 ui.label(RichText::new("Sources").font(scene::semi(14.0)));
                 for (u, t) in &a.sources {
-                    ui.hyperlink_to(t, u);
+                    match u.strip_prefix("note:") {
+                        Some(path) => {
+                            if ui.link(format!("Note: {t}")).on_hover_text("A note from your second brain. Click to read it.").clicked() {
+                                self.view(std::path::Path::new(path));
+                            }
+                        }
+                        None => {
+                            ui.hyperlink_to(t, u);
+                        }
+                    }
                 }
             }
             if !running {
@@ -2038,6 +2230,7 @@ impl App {
         let spot = data::kind(&a.kind).spot;
         let mut st: Vec<(&str, &str)> = vec![("read", "Read brief")];
         match spot {
+            _ if self.uses_brain(a) => st.push(("spot", "Brain")),
             Spot::Library => st.push(("spot", "Library")),
             Spot::Whiteboard => st.push(("spot", "Whiteboard")),
             Spot::Meeting => st.push(("spot", "Meeting")),
@@ -2394,6 +2587,12 @@ impl App {
                     } else if self.store.settings.models.get(pv).map(|m| m.is_empty()).unwrap_or(true) {
                         ui.label(RichText::new("Type a model id, or press Load models in Settings to pick from a list.").small().color(MUTED));
                     }
+                    let has_brain = self.brain.is_some();
+                    let mut use_brain = !d.draft.no_brain;
+                    let cb = ui.add_enabled(has_brain, egui::Checkbox::new(&mut use_brain, "Look things up in the second brain (server room)"));
+                    if cb.on_disabled_hover_text("Connect a second brain in the server room first: click the server room on the floor").changed() {
+                        d.draft.no_brain = !use_brain;
+                    }
                     if d.draft.kind == "manager" {
                         let mut can = !d.draft.no_hire;
                         if ui.checkbox(&mut can, "Can hire teammates when the project needs a role nobody covers").changed() {
@@ -2594,6 +2793,7 @@ impl eframe::App for App {
             self.settings_ui(&ctx);
         }
         self.viewer_ui(&ctx);
+        self.server_ui(&ctx);
         if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
             let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("drop")));
             let r = ctx.content_rect();

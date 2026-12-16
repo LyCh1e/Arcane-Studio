@@ -46,6 +46,8 @@ pub struct Agent {
     pub no_hire: bool,
     /// File names of the latest result in the outputs folder.
     pub out_files: Vec<String>,
+    /// True stops this agent from looking things up in the second brain.
+    pub no_brain: bool,
 }
 
 impl Default for Agent {
@@ -78,6 +80,7 @@ impl Default for Agent {
             effort: String::new(),
             no_hire: false,
             out_files: vec![],
+            no_brain: false,
         }
     }
 }
@@ -95,6 +98,8 @@ pub struct Settings {
     pub models: BTreeMap<String, Vec<String>>,
     /// Ollama's OpenAI-compatible address.
     pub ollama_url: String,
+    /// Folder of the second brain connected in the server room; empty when none.
+    pub brain_dir: String,
 }
 
 impl Default for Settings {
@@ -107,6 +112,7 @@ impl Default for Settings {
             keys: BTreeMap::new(),
             models: BTreeMap::new(),
             ollama_url: String::new(),
+            brain_dir: String::new(),
         }
     }
 }
@@ -376,6 +382,12 @@ pub fn short_path(p: &Path) -> String {
         let r = rest.to_string_lossy();
         Some(if r.is_empty() { label.to_string() } else { format!("{label}{sep}{r}") })
     };
+    // the app's own folder shows by its name, e.g. Arcane-Studio\Outputs
+    if let Some(h) = app_home() {
+        if let Some(s) = h.file_name().map(|n| n.to_string_lossy().to_string()).and_then(|n| tail(&h, &n)) {
+            return s;
+        }
+    }
     if cfg!(windows) {
         if let Some(s) = dirs::data_dir().and_then(|d| tail(&d, "%APPDATA%")) {
             return s;
@@ -387,13 +399,77 @@ pub fn short_path(p: &Path) -> String {
     p.to_string_lossy().to_string()
 }
 
-/// Where finished work is saved: Documents\Agent Studio\Outputs.
-pub fn outputs_dir() -> PathBuf {
+/// The folder next to the program, or the project folder for a build run from its `target`
+/// folder. None when that folder can't be written to (for example under Program Files).
+fn portable_home() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let mut dir = exe.parent()?.to_path_buf();
+    // cargo puts builds in <project>/target/[<target>/]release
+    if let Some(t) = dir.ancestors().find(|a| a.file_name().map(|n| n == "target").unwrap_or(false)) {
+        if let Some(root) = t.parent().filter(|r| r.join("Cargo.toml").is_file()) {
+            dir = root.to_path_buf();
+        }
+    }
+    let probe = dir.join(".agent-studio-write-test");
+    std::fs::write(&probe, b"").ok()?;
+    let _ = std::fs::remove_file(&probe);
+    Some(dir)
+}
+
+/// The folder that holds Skills and Outputs: next to the program, so they're easy to find.
+/// `AGENT_STUDIO_HOME` overrides it. Falls back to the per-user folders when the program's
+/// folder can't be written to.
+pub fn app_home() -> Option<PathBuf> {
+    if let Some(h) = std::env::var_os("AGENT_STUDIO_HOME").filter(|h| !h.is_empty()) {
+        return Some(PathBuf::from(h));
+    }
+    static HOME: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    HOME.get_or_init(portable_home).clone()
+}
+
+/// The per-user folders used before Skills and Outputs moved next to the program.
+fn old_skills_dir() -> PathBuf {
+    dirs::data_dir().unwrap_or_else(|| PathBuf::from(".")).join("AgentStudio").join("Skills")
+}
+
+fn old_outputs_dir() -> PathBuf {
     dirs::document_dir()
         .map(|d| d.join("Agent Studio"))
         .or_else(|| dirs::data_dir().map(|d| d.join("AgentStudio")))
         .unwrap_or_else(|| PathBuf::from("."))
         .join("Outputs")
+}
+
+/// Where finished work is saved: the Outputs folder next to the program.
+pub fn outputs_dir() -> PathBuf {
+    app_home().map(|h| h.join("Outputs")).unwrap_or_else(old_outputs_dir)
+}
+
+fn copy_tree(from: &Path, to: &Path) -> std::io::Result<usize> {
+    std::fs::create_dir_all(to)?;
+    let mut n = 0;
+    for e in std::fs::read_dir(from)?.flatten() {
+        let (src, dst) = (e.path(), to.join(e.file_name()));
+        if src.is_dir() {
+            n += copy_tree(&src, &dst)?;
+        } else if !dst.exists() {
+            std::fs::copy(&src, &dst)?;
+            n += 1;
+        }
+    }
+    Ok(n)
+}
+
+/// Copies skills and outputs from the old per-user folders the first time the new folders
+/// are used. The old folders are left as they were. Returns how many files were copied.
+pub fn move_to_app_home() -> usize {
+    let mut n = 0;
+    for (old, new) in [(old_skills_dir(), skills_dir()), (old_outputs_dir(), outputs_dir())] {
+        if old != new && old.is_dir() && !new.exists() {
+            n += copy_tree(&old, &new).unwrap_or(0);
+        }
+    }
+    n
 }
 
 /// A saved output file.
@@ -640,9 +716,187 @@ pub struct Skill {
     pub body: Option<String>,
 }
 
+// ---------------- second brain ----------------
+
+/// A note from the user's second brain (an Obsidian vault or any folder of notes).
+pub struct Note {
+    pub title: String,
+    /// Path inside the brain folder.
+    pub rel: String,
+    pub text: String,
+    /// `text` in ASCII lower case: same byte positions, for searching.
+    low: String,
+}
+
+pub struct Brain {
+    pub root: PathBuf,
+    pub notes: Vec<Note>,
+}
+
+/// One note picked for a task, with the part of it that matched.
+pub struct Hit {
+    pub title: String,
+    pub path: PathBuf,
+    pub snippet: String,
+}
+
+const NOTE_EXTS: &[&str] = &["md", "markdown", "txt", "org"];
+const MAX_NOTES: usize = 20_000;
+
+fn note_title(text: &str, stem: &str) -> String {
+    if let Some(t) = fm_value(text, "title").filter(|t| !t.is_empty()) {
+        return t;
+    }
+    text.lines()
+        .find_map(|l| l.strip_prefix("# ").map(|t| t.trim().to_string()))
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| stem.to_string())
+}
+
+/// Reads every note in a folder. Skips hidden folders (.obsidian, .git, .trash) and big files.
+pub fn index_brain(root: &Path) -> Result<Brain, String> {
+    if !root.is_dir() {
+        return Err(format!("{} isn't a folder.", short_path(root)));
+    }
+    let mut notes = vec![];
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            let path = e.path();
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') || name == "node_modules" {
+                continue;
+            }
+            let Ok(md) = e.metadata() else { continue };
+            if md.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            let ext = path.extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
+            if !NOTE_EXTS.contains(&ext.as_str()) || md.len() > 2_000_000 {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else { continue };
+            let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+            let rel = path.strip_prefix(root).map(|r| r.to_string_lossy().to_string()).unwrap_or(name);
+            let title = note_title(&text, &stem);
+            notes.push(Note { low: text.to_ascii_lowercase(), title, rel, text });
+            if notes.len() >= MAX_NOTES {
+                break;
+            }
+        }
+        if notes.len() >= MAX_NOTES {
+            break;
+        }
+    }
+    if notes.is_empty() {
+        return Err("No notes found. The folder needs Markdown (.md) or text files.".into());
+    }
+    notes.sort_by(|a, b| a.rel.cmp(&b.rel));
+    Ok(Brain { root: root.to_path_buf(), notes })
+}
+
+const STOP: &[&str] = &[
+    "the", "and", "for", "are", "but", "not", "you", "your", "with", "this", "that", "from", "they", "will", "would", "there", "their", "what",
+    "about", "which", "when", "make", "like", "into", "than", "then", "them", "these", "some", "could", "other", "more", "also", "how", "all",
+    "can", "has", "have", "had", "was", "were", "its", "our", "out", "who", "why", "please", "write", "give", "need", "want", "should", "each",
+];
+
+fn terms(q: &str) -> Vec<String> {
+    let mut v: Vec<String> = vec![];
+    for w in q.to_ascii_lowercase().split(|c: char| !c.is_alphanumeric()) {
+        if w.len() >= 3 && !STOP.contains(&w) && !v.iter().any(|x| x == w) {
+            v.push(w.to_string());
+        }
+    }
+    v.truncate(32);
+    v
+}
+
+fn floor_char(s: &str, mut i: usize) -> usize {
+    i = i.min(s.len());
+    while !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+/// The notes that best match a task, each cut to the part that matters, within `budget` chars.
+pub fn search_brain(b: &Brain, query: &str, max: usize, budget: usize) -> Vec<Hit> {
+    let ts = terms(query);
+    if ts.is_empty() {
+        return vec![];
+    }
+    let n = b.notes.len() as f32;
+    let idf: Vec<f32> = ts
+        .iter()
+        .map(|t| {
+            let df = b.notes.iter().filter(|x| x.low.contains(t.as_str())).count() as f32;
+            if df == 0.0 { 0.0 } else { (n / df).ln() + 1.0 }
+        })
+        .collect();
+    let mut scored: Vec<(f32, usize)> = b
+        .notes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, x)| {
+            let title = x.title.to_ascii_lowercase();
+            let mut sc = 0.0;
+            let mut found = 0;
+            for (t, w) in ts.iter().zip(&idf) {
+                let c = x.low.matches(t.as_str()).take(20).count();
+                if c > 0 {
+                    found += 1;
+                    sc += w * (c as f32).sqrt();
+                }
+                if title.contains(t.as_str()) {
+                    sc += w * 3.0;
+                }
+            }
+            // a note matching several of the words beats one repeating a single word
+            (sc > 0.0).then_some((sc * (found as f32).sqrt(), i))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+    scored.truncate(max);
+    if scored.is_empty() {
+        return vec![];
+    }
+    let each = (budget / scored.len()).max(600);
+    scored
+        .into_iter()
+        .map(|(_, i)| {
+            let x = &b.notes[i];
+            let body = x.text.trim();
+            let snippet = if body.len() <= each {
+                body.to_string()
+            } else {
+                // start a little before the first match of the rarest word in this note
+                let pos = ts
+                    .iter()
+                    .zip(&idf)
+                    .filter_map(|(t, w)| x.low.find(t.as_str()).map(|p| (w, p)))
+                    .max_by(|a, b| a.0.total_cmp(b.0))
+                    .map(|(_, p)| p)
+                    .unwrap_or(0);
+                let mut start = floor_char(&x.text, pos.saturating_sub(each / 4));
+                if let Some(nl) = x.text[..start].rfind('\n').filter(|nl| start - nl < 200) {
+                    start = nl + 1;
+                }
+                let end = floor_char(&x.text, start + each);
+                let pre = if start > 0 { "[...]\n" } else { "" };
+                let post = if end < x.text.len() { "\n[...]" } else { "" };
+                format!("{pre}{}{post}", x.text[start..end].trim())
+            };
+            Hit { title: x.title.clone(), path: b.root.join(&x.rel), snippet }
+        })
+        .collect()
+}
+
 /// The user's skill library: one folder per skill, each holding a SKILL.md.
 pub fn skills_dir() -> PathBuf {
-    dirs::data_dir().unwrap_or_else(|| PathBuf::from(".")).join("AgentStudio").join("Skills")
+    app_home().map(|h| h.join("Skills")).unwrap_or_else(old_skills_dir)
 }
 
 /// Every skill in the library, sorted by name.
@@ -857,6 +1111,7 @@ mod tests {
         std::fs::write(src.join("tone.md"), "Write warmly.").unwrap();
         std::fs::write(src.join("photo.png"), "x").unwrap();
         std::env::set_var("XDG_DATA_HOME", tmp.join("data"));
+        std::env::set_var("AGENT_STUDIO_HOME", tmp.join("home"));
         let (added, problems) = import_skills(&[src.join("pack"), src.join("tone.md"), src.join("photo.png")]);
         assert_eq!(added, vec!["critique".to_string(), "tone".to_string()]);
         assert_eq!(problems.len(), 1, "{problems:?}");
@@ -868,6 +1123,30 @@ mod tests {
             remove_skill("tone").unwrap();
             assert_eq!(library().len(), 1);
         }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn searches_the_second_brain() {
+        let tmp = std::env::temp_dir().join(format!("as-brain-{}", std::process::id()));
+        std::fs::create_dir_all(tmp.join("Projects")).unwrap();
+        std::fs::create_dir_all(tmp.join(".obsidian")).unwrap();
+        std::fs::write(tmp.join(".obsidian").join("app.md"), "pricing pricing pricing").unwrap();
+        std::fs::write(tmp.join("Projects").join("cafe.md"), "---\ntitle: Cafe plan\n---\nOur cafe pricing: flat white 4.50, oat milk free.").unwrap();
+        let long = format!("# Supplier notes\n{}\nBeans come from Kenya; pricing is per kilo.\n{}", "filler line\n".repeat(400), "more filler\n".repeat(400));
+        std::fs::write(tmp.join("suppliers.md"), long).unwrap();
+        std::fs::write(tmp.join("diary.txt"), "Went for a walk.").unwrap();
+        std::fs::write(tmp.join("photo.png"), "x").unwrap();
+        let b = index_brain(&tmp).unwrap();
+        assert_eq!(b.notes.len(), 3, "hidden folders and images are skipped");
+        let hits = search_brain(&b, "Set the cafe pricing for the menu", 5, 4000);
+        assert_eq!(hits[0].title, "Cafe plan");
+        assert!(hits.iter().any(|h| h.title == "Supplier notes"));
+        assert!(!hits.iter().any(|h| h.title == "diary"));
+        let sup = hits.iter().find(|h| h.title == "Supplier notes").unwrap();
+        assert!(sup.snippet.contains("Kenya") && sup.snippet.starts_with("[...]") && sup.snippet.len() < 2500, "{}", sup.snippet.len());
+        assert!(search_brain(&b, "the and for", 5, 4000).is_empty());
+        assert!(index_brain(&tmp.join("nope")).is_err());
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

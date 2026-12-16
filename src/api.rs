@@ -38,16 +38,34 @@ pub struct Req {
     pub demo: Option<String>,
     /// Command-line tool for subscription providers (Claude Code, Codex, Gemini CLI).
     pub cli: Option<std::path::PathBuf>,
+    /// The second brain and what to look up in it.
+    pub brain: Option<(Arc<crate::data::Brain>, String)>,
 }
 
-pub fn spawn(req: Req, tx: Sender<Ev>, ctx: eframe::egui::Context) {
+pub fn spawn(mut req: Req, tx: Sender<Ev>, ctx: eframe::egui::Context) {
     std::thread::spawn(move || {
+        // look up the most relevant notes in the second brain and hand them to the agent
+        let mut notes: Vec<(String, String)> = vec![];
+        if let Some((b, q)) = req.brain.take() {
+            let hits = crate::data::search_brain(&b, &q, 5, 7000);
+            if !hits.is_empty() {
+                req.system.push_str("\nThese notes come from the user's second brain, their own knowledge base. Use them where they help, prefer them over guesses, and name the note when you rely on one:\n");
+                for h in &hits {
+                    req.system.push_str(&format!("\n<note title=\"{}\">\n{}\n</note>\n", h.title, h.snippet));
+                    notes.push((format!("note:{}", h.path.display()), h.title.clone()));
+                }
+            }
+        }
         let result = match req.demo.clone() {
             Some(t) => demo(&req, &t, &tx, &ctx),
             None if req.cli.is_some() => call_cli(&req, &tx, &ctx),
             None if req.provider == "anthropic" => call(&req, &tx, &ctx),
             None => call_compat(&req, &tx, &ctx),
         };
+        let result = result.map(|mut o| {
+            o.sources.extend(notes);
+            o
+        });
         let _ = tx.send(Ev::Done { run: req.run, result });
         ctx.request_repaint();
     });
@@ -490,6 +508,7 @@ mod tests {
             cancel: Arc::new(AtomicBool::new(false)),
             demo: None,
             cli: Some(exe),
+            brain: None,
         };
         call_cli(&req, &tx, &eframe::egui::Context::default())
     }
@@ -535,7 +554,7 @@ printf 'Mars, Jupiter, Saturn' > "$out""#);
         let req_msgs = vec![(true, "Hi".to_string()), (false, "Hello!".to_string()), (true, "Go".to_string())];
         let req = Req {
             run: 1, provider: "codex".into(), base: String::new(), key: String::new(), model: String::new(), effort: String::new(),
-            system: "Rules".into(), messages: req_msgs, web: false, cancel: Arc::new(AtomicBool::new(false)), demo: None, cli: None,
+            system: "Rules".into(), messages: req_msgs, web: false, cancel: Arc::new(AtomicBool::new(false)), demo: None, cli: None, brain: None,
         };
         let p = cli_prompt(&req);
         assert!(p.starts_with("Rules\n\nConversation so far:"));

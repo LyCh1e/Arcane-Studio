@@ -5,3 +5,5 @@
 .env
 .env.*
 state.json
+/Skills/
+/Outputs/
