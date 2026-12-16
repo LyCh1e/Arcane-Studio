@@ -128,6 +128,9 @@ The panel on the right opens on the **Team** tab with the office card at the top
 Short on time? **Starter crew** hires a manager, researcher, writer and editor, wired to pass
 work along, and fills in a sample project.
 
+**Dark mode:** the moon button in the top bar switches to dark mode (the sun switches back).
+Settings also has **Appearance**: Light, Dark, or Same as system. Your choice is remembered.
+
 ### 5. Hire agents
 
 Click **+ Hire agent**, a **Quick hire** role, or an empty desk. In the hire dialog:

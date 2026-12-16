@@ -27,7 +27,6 @@ pub const S: f32 = 0.62;
 pub const SPEED: f32 = 230.0;
 
 // startup palette, with the brand's purple and gold
-pub const BG: Color32 = Color32::from_rgb(243, 240, 234);
 pub const INK: Color32 = Color32::from_rgb(31, 27, 46);
 pub const MUTED: Color32 = Color32::from_rgb(108, 104, 124);
 pub const BRAND: Color32 = Color32::from_rgb(45, 18, 78);
@@ -358,6 +357,8 @@ pub struct OfficeView<'a> {
     pub brain: Option<(&'a str, usize)>,
     /// True while the second brain is being read.
     pub brain_loading: bool,
+    /// The color around the building (light or dark mode).
+    pub bg: Color32,
 }
 
 pub fn cat_color(cat: &str) -> Color32 {
@@ -378,7 +379,7 @@ fn sits(ac: &Actor) -> bool {
 
 /// Draws the whole office. Returns the canvas mapping for hit tests.
 pub fn draw(p: &Painter, rect: Rect, t: f64, actors: &[Actor], packets: &[Packet], drop_slot: Option<usize>, office: &OfficeView) -> Map {
-    p.rect_filled(rect, 0.0, BG);
+    p.rect_filled(rect, 0.0, office.bg);
     let m = fit(rect);
     let at = |pl: Place| actors.iter().any(|ac| ac.place == Some(pl) && ac.away.is_some() && ac.act != Act::Walk);
     let accent = office.accent;

@@ -111,6 +111,8 @@ pub struct Settings {
     pub brain_dir: String,
     /// The message bar is folded down to a slim strip.
     pub msg_collapsed: bool,
+    /// "light", "dark" or "system".
+    pub theme: String,
 }
 
 impl Default for Settings {
@@ -125,6 +127,7 @@ impl Default for Settings {
             ollama_url: String::new(),
             brain_dir: String::new(),
             msg_collapsed: false,
+            theme: "light".into(),
         }
     }
 }

@@ -14,15 +14,123 @@ use eframe::egui::{
     KeyboardShortcut, Layout, Margin, Modifiers, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, Theme,
     Vec2, pos2, vec2,
 };
-use scene::{Act, Place, AMBER, GOLD, GREEN, INK, MUTED, PRIMARY, RED, TEAL};
+use scene::{Act, Place, AMBER, GOLD, GREEN, RED, TEAL};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 
-const PANEL: Color32 = Color32::WHITE;
-const CARD: Color32 = Color32::from_rgb(250, 248, 245);
-const LINE: Color32 = Color32::from_rgb(232, 226, 218);
+/// The colors of the panels, cards and text, in light and dark mode.
+struct Pal {
+    /// Behind the office floor.
+    bg: Color32,
+    panel: Color32,
+    /// Cards and windows.
+    surface: Color32,
+    card: Color32,
+    /// Text fields.
+    field: Color32,
+    line: Color32,
+    ink: Color32,
+    muted: Color32,
+    primary: Color32,
+    brand: Color32,
+    button: Color32,
+    hover: Color32,
+    /// Tints mix toward this.
+    base: Color32,
+}
+
+const LIGHT: Pal = Pal {
+    bg: Color32::from_rgb(243, 240, 234),
+    panel: Color32::WHITE,
+    surface: Color32::WHITE,
+    card: Color32::from_rgb(250, 248, 245),
+    field: Color32::from_rgb(251, 250, 248),
+    line: Color32::from_rgb(232, 226, 218),
+    ink: Color32::from_rgb(31, 27, 46),
+    muted: Color32::from_rgb(108, 104, 124),
+    primary: Color32::from_rgb(98, 58, 184),
+    brand: Color32::from_rgb(45, 18, 78),
+    button: Color32::from_rgb(244, 241, 236),
+    hover: Color32::from_rgb(238, 234, 248),
+    base: Color32::WHITE,
+};
+
+const DARK: Pal = Pal {
+    bg: Color32::from_rgb(20, 19, 27),
+    panel: Color32::from_rgb(28, 26, 37),
+    surface: Color32::from_rgb(37, 34, 48),
+    card: Color32::from_rgb(33, 31, 43),
+    field: Color32::from_rgb(23, 22, 31),
+    line: Color32::from_rgb(56, 52, 72),
+    ink: Color32::from_rgb(236, 233, 245),
+    muted: Color32::from_rgb(160, 155, 180),
+    primary: Color32::from_rgb(146, 112, 236),
+    brand: Color32::from_rgb(222, 210, 255),
+    button: Color32::from_rgb(45, 42, 58),
+    hover: Color32::from_rgb(58, 50, 84),
+    base: Color32::from_rgb(28, 26, 37),
+};
+
+static DARK_ON: AtomicBool = AtomicBool::new(false);
+
+fn pal() -> &'static Pal {
+    if DARK_ON.load(Ordering::Relaxed) {
+        &DARK
+    } else {
+        &LIGHT
+    }
+}
+fn ink() -> Color32 {
+    pal().ink
+}
+fn muted() -> Color32 {
+    pal().muted
+}
+fn panel() -> Color32 {
+    pal().panel
+}
+fn surface() -> Color32 {
+    pal().surface
+}
+fn card_bg() -> Color32 {
+    pal().card
+}
+fn line() -> Color32 {
+    pal().line
+}
+fn primary() -> Color32 {
+    pal().primary
+}
+fn brand() -> Color32 {
+    pal().brand
+}
+/// A color for text on a tinted background: as is in light mode, brighter in dark mode.
+fn fg(c: Color32) -> Color32 {
+    if DARK_ON.load(Ordering::Relaxed) {
+        scene::light(c, 0.42)
+    } else {
+        c
+    }
+}
+
+/// A deeper shade for text on a pale tint; in dark mode a brighter one.
+fn deep(c: Color32, k: f32) -> Color32 {
+    if DARK_ON.load(Ordering::Relaxed) {
+        scene::light(c, 0.5)
+    } else {
+        scene::dark(c, k)
+    }
+}
+
+/// A pale version of a color for backgrounds: toward white in light mode, toward the panel
+/// color in dark mode. `k` is how far (0 = the color itself, 1 = the background).
+fn tint(c: Color32, k: f32) -> Color32 {
+    let b = pal().base;
+    let f = |v: u8, t: u8| (v as f32 + (t as f32 - v as f32) * k) as u8;
+    Color32::from_rgb(f(c.r(), b.r()), f(c.g(), b.g()), f(c.b(), b.b()))
+}
 const NAMES: [&str; 24] = [
     "Ada", "Milo", "Rui", "Noor", "Juno", "Kofi", "Lena", "Ines", "Tomas", "Yuki", "Sami", "Bea", "Omar", "Priya", "Leo",
     "Mei", "Ravi", "Zoe", "Hugo", "Asha", "Finn", "Lina", "Theo", "Nia",
@@ -254,6 +362,7 @@ impl App {
     fn new(ctx: &egui::Context) -> Self {
         setup_style(ctx);
         let mut store = data::load();
+        ctx.set_theme(theme_pref(&store.settings.theme));
         if store.offices.is_empty() {
             store.offices.push(Office { id: "hq".into(), name: "HQ".into(), color: 0, ..Default::default() });
         }
@@ -1382,13 +1491,13 @@ impl App {
             let unread = n.saturating_sub(self.msg_seen);
             let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click());
             let p = ui.painter();
-            chat_icon(p, pos2(rect.left() + 10.0, rect.center().y + 1.0), 17.0, PRIMARY, Color32::WHITE);
-            let g = p.layout_no_wrap("Messages".into(), scene::semi(14.0), INK);
+            chat_icon(p, pos2(rect.left() + 10.0, rect.center().y + 1.0), 17.0, primary(), surface());
+            let g = p.layout_no_wrap("Messages".into(), scene::semi(14.0), ink());
             let gw = g.size().x;
-            p.galley(pos2(rect.left() + 26.0, rect.center().y - g.size().y / 2.0), g, INK);
+            p.galley(pos2(rect.left() + 26.0, rect.center().y - g.size().y / 2.0), g, ink());
             let note = if unread > 0 { format!("{unread} new repl{}", if unread == 1 { "y" } else { "ies" }) } else { "Send a task to one office or all of them".into() };
-            p.text(pos2(rect.left() + 38.0 + gw, rect.center().y), Align2::LEFT_CENTER, note, scene::semi(12.5), if unread > 0 { scene::CORAL } else { MUTED });
-            chevron(p, pos2(rect.right() - 12.0, rect.center().y), true, if resp.hovered() { PRIMARY } else { MUTED });
+            p.text(pos2(rect.left() + 38.0 + gw, rect.center().y), Align2::LEFT_CENTER, note, scene::semi(12.5), if unread > 0 { scene::CORAL } else { muted() });
+            chevron(p, pos2(rect.right() - 12.0, rect.center().y), true, if resp.hovered() { primary() } else { muted() });
             if resp.hovered() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
@@ -1403,27 +1512,27 @@ impl App {
             let mut jump: Option<(String, String)> = None;
             ScrollArea::vertical().max_height(190.0).auto_shrink([false, true]).stick_to_bottom(true).show(ui, |ui| {
                 if n == 0 {
-                    ui.label(RichText::new("No messages yet. Send a task to one office or all of them, and each office's manager (or everyone, if there's no manager) gets to work. Replies show up here.").color(MUTED));
+                    ui.label(RichText::new("No messages yet. Send a task to one office or all of them, and each office's manager (or everyone, if there's no manager) gets to work. Replies show up here.").color(muted()));
                 }
                 for p in self.store.messages.iter().rev().take(60).rev() {
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         let col = if p.user {
-                            PRIMARY
+                            primary()
                         } else if p.err {
                             RED
                         } else {
-                            self.agent(&p.agent).map(|a| scene::dark(scene::rgb(a.shirt), 0.15)).unwrap_or(MUTED)
+                            self.agent(&p.agent).map(|a| deep(scene::rgb(a.shirt), 0.15)).unwrap_or(muted())
                         };
-                        ui.label(RichText::new(data::ago(p.at)).small().color(MUTED));
+                        ui.label(RichText::new(data::ago(p.at)).small().color(muted()));
                         ui.label(RichText::new(&p.from).font(scene::semi(13.0)).color(col));
                         if !p.to.is_empty() {
-                            ui.label(RichText::new(if p.user { format!("→ {}", p.to) } else { format!("· {}", p.to) }).small().color(MUTED));
+                            ui.label(RichText::new(if p.user { format!("→ {}", p.to) } else { format!("· {}", p.to) }).small().color(muted()));
                         }
                         let one: String = p.text.split_whitespace().collect::<Vec<_>>().join(" ");
                         let short: String = one.chars().take(260).collect();
                         let more = one.chars().count() > 260;
-                        ui.label(RichText::new(format!("{short}{}", if more { "..." } else { "" })).color(if p.err { RED } else { INK }));
+                        ui.label(RichText::new(format!("{short}{}", if more { "..." } else { "" })).color(if p.err { RED } else { ink() }));
                         if !p.agent.is_empty() {
                             if let Some(a) = self.agent(&p.agent) {
                                 if ui.link(RichText::new("Open").small()).on_hover_text(format!("See {}'s full result", a.name)).clicked() {
@@ -1443,8 +1552,8 @@ impl App {
         }
         ui.horizontal(|ui| {
             let (ir, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
-            chat_icon(ui.painter(), ir.center(), 19.0, PRIMARY, Color32::WHITE);
-            ui.label(RichText::new("Message").font(scene::semi(14.0)).color(INK));
+            chat_icon(ui.painter(), ir.center(), 19.0, primary(), surface());
+            ui.label(RichText::new("Message").font(scene::semi(14.0)).color(ink()));
             // keep the target valid when offices or agents go away
             let valid = match &self.msg_to {
                 MsgTo::All => true,
@@ -1502,10 +1611,10 @@ impl App {
             }
             let (cr, cresp) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
             if cresp.hovered() {
-                ui.painter().rect_filled(cr, 6.0, scene::light(PRIMARY, 0.88));
+                ui.painter().rect_filled(cr, 6.0, tint(primary(), 0.88));
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
-            chevron(ui.painter(), cr.center(), false, if cresp.hovered() { PRIMARY } else { MUTED });
+            chevron(ui.painter(), cr.center(), false, if cresp.hovered() { primary() } else { muted() });
             if cresp.on_hover_text("Fold the message bar away").clicked() {
                 self.set_msg_collapsed(true);
             }
@@ -1615,8 +1724,13 @@ impl App {
         let view = scene::OfficeView { name: &name, accent: self.accent(&office), links: &links, logo: self.logo.as_ref().map(|t| t.id()),
             brain: self.brain.as_ref().map(|b| (b.root.file_name().and_then(|n| n.to_str()).unwrap_or("Second brain"), b.notes.len())),
             brain_loading: self.brain_rx.is_some(),
+            bg: pal().bg,
         };
         let m = scene::draw(&ui.painter_at(rect), rect, now, &actors, &packets, drop_slot, &view);
+        if DARK_ON.load(Ordering::Relaxed) {
+            // evening in the office: the floor dims a little to sit in the dark window
+            ui.painter_at(rect).rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(14, 10, 34, 64));
+        }
         if let Some(payload) = resp.dnd_release_payload::<SkillDrag>() {
             if let Some(slot) = pointer.and_then(|p| scene::slot_at(&m, p)) {
                 if let Some(a) = self.store.agents.iter_mut().find(|a| a.office == office && a.slot == slot) {
@@ -1652,11 +1766,11 @@ impl App {
         }
         if self.crew(&office).is_empty() {
             let c = rect.center_bottom() - vec2(0.0, 30.0);
-            let g = ui.painter().layout_no_wrap("This office is empty. Click a desk or Hire agent to get started.".into(), scene::semi(15.0), INK);
+            let g = ui.painter().layout_no_wrap("This office is empty. Click a desk or Hire agent to get started.".into(), scene::semi(15.0), ink());
             let r = egui::Rect::from_center_size(c, g.size() + vec2(28.0, 14.0));
-            ui.painter().rect_filled(r, 18.0, Color32::WHITE);
-            ui.painter().rect_stroke(r, 18.0, Stroke::new(1.0, LINE), StrokeKind::Inside);
-            ui.painter().galley(r.center() - g.size() / 2.0, g, INK);
+            ui.painter().rect_filled(r, 18.0, surface());
+            ui.painter().rect_stroke(r, 18.0, Stroke::new(1.0, line()), StrokeKind::Inside);
+            ui.painter().galley(r.center() - g.size() / 2.0, g, ink());
         }
     }
 
@@ -1705,10 +1819,10 @@ impl App {
             ),
             Some(r) if r.pending.is_some() => ("Up next".into(), AMBER),
             Some(r) if r.phase == Phase::Error && r.err != "Stopped." => ("Needs attention".into(), RED),
-            Some(r) if r.err == "Stopped." => ("Stopped".into(), MUTED),
+            Some(r) if r.err == "Stopped." => ("Stopped".into(), muted()),
             Some(r) if r.on_break => ("On a break".into(), TEAL),
             Some(r) if r.finished => ("Done".into(), GREEN),
-            _ => ("Idle".into(), MUTED),
+            _ => ("Idle".into(), muted()),
         }
     }
 
@@ -1724,7 +1838,7 @@ impl App {
                 let (r, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
                 ui.painter().image(t.id(), r, egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
             }
-            ui.label(RichText::new("Agent Studio").font(scene::bold(19.0)).color(scene::BRAND));
+            ui.label(RichText::new("Agent Studio").font(scene::bold(19.0)).color(brand()));
             ui.add_space(18.0);
             // office tabs
             let mut pick = None;
@@ -1735,9 +1849,9 @@ impl App {
                 let accent = scene::ACCENTS[o.color % scene::ACCENTS.len()];
                 let link = if o.links.is_empty() { "" } else { "↔ " };
                 let label = if w > 0 { format!("{link}{}  ·  {w} working", o.name) } else { format!("{link}{}  ·  {n}", o.name) };
-                let b = egui::Button::new(RichText::new(label).font(scene::semi(14.0)).color(if on { INK } else { MUTED }))
-                    .fill(if on { scene::light(accent, 0.86) } else { Color32::TRANSPARENT })
-                    .stroke(if on { Stroke::new(1.5, accent) } else { Stroke::new(1.0, LINE) })
+                let b = egui::Button::new(RichText::new(label).font(scene::semi(14.0)).color(if on { ink() } else { muted() }))
+                    .fill(if on { tint(accent, 0.86) } else { Color32::TRANSPARENT })
+                    .stroke(if on { Stroke::new(1.5, accent) } else { Stroke::new(1.0, line()) })
                     .corner_radius(18)
                     .min_size(vec2(0.0, 34.0));
                 if ui.add(b).on_hover_text(if o.project.is_empty() { "No project set yet".to_string() } else { o.project.clone() }).clicked() {
@@ -1750,12 +1864,18 @@ impl App {
                     self.select(None);
                 }
             }
-            if self.store.offices.len() < data::MAX_OFFICES && ui.add(soft_btn("+ New office", PRIMARY)).on_hover_text("Open another office with its own crew and project").clicked() {
+            if self.store.offices.len() < data::MAX_OFFICES && ui.add(soft_btn("+ New office", primary())).on_hover_text("Open another office with its own crew and project").clicked() {
                 self.add_office();
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.add(soft_btn("Settings", MUTED)).clicked() {
+                if ui.add(soft_btn("Settings", muted())).clicked() {
                     self.settings_open = true;
+                }
+                let dark = ui.ctx().theme() == Theme::Dark;
+                if theme_button(ui, dark).on_hover_text(if dark { "Switch to light mode" } else { "Switch to dark mode" }).clicked() {
+                    self.store.settings.theme = if dark { "light".into() } else { "dark".into() };
+                    ui.ctx().set_theme(theme_pref(&self.store.settings.theme));
+                    self.dirty = true;
                 }
                 let unread = self.store.messages.len().saturating_sub(self.msg_seen);
                 let shown = !self.store.settings.msg_collapsed;
@@ -1767,7 +1887,7 @@ impl App {
                     }
                 }
                 let n = self.crew(&self.office).len();
-                if n <= 4 && ui.add(soft_btn("Starter crew", PRIMARY)).on_hover_text("A manager, researcher, writer and editor, wired to work together").clicked() {
+                if n <= 4 && ui.add(soft_btn("Starter crew", primary())).on_hover_text("A manager, researcher, writer and editor, wired to work together").clicked() {
                     self.starter_crew();
                 }
                 if ui.add_enabled(n < 8, primary_btn("+ Hire agent")).clicked() {
@@ -1808,8 +1928,8 @@ impl App {
         ui.horizontal(|ui| {
             for (t, label) in [(Side::Team, "Team"), (Side::Skills, "Skills"), (Side::Outputs, "Files")] {
                 let on = self.side_tab == t;
-                let b = egui::Button::new(RichText::new(label).font(scene::semi(14.0)).color(if on { Color32::WHITE } else { PRIMARY }))
-                    .fill(if on { PRIMARY } else { scene::light(PRIMARY, 0.9) })
+                let b = egui::Button::new(RichText::new(label).font(scene::semi(14.0)).color(if on { Color32::WHITE } else { primary() }))
+                    .fill(if on { primary() } else { tint(primary(), 0.9) })
                     .corner_radius(8)
                     .min_size(vec2(90.0, 30.0));
                 if ui.add(b).clicked() {
@@ -1869,13 +1989,13 @@ impl App {
         let mut view: Option<String> = None;
         let mut reload = false;
         heading(ui, "Skill library");
-        ui.label(RichText::new("A skill is a Markdown file, usually SKILL.md, with instructions an agent follows. Add them here or drop files and folders anywhere on the window, then drag them into an agent's loadout when you hire or edit them.").small().color(MUTED));
+        ui.label(RichText::new("A skill is a Markdown file, usually SKILL.md, with instructions an agent follows. Add them here or drop files and folders anywhere on the window, then drag them into an agent's loadout when you hire or edit them.").small().color(muted()));
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
             if ui.add(primary_btn("Add skill files")).clicked() {
                 pick = Some(false);
             }
-            if ui.add(soft_btn("Add a folder", PRIMARY)).on_hover_text("Adds every SKILL.md inside it").clicked() {
+            if ui.add(soft_btn("Add a folder", primary())).on_hover_text("Adds every SKILL.md inside it").clicked() {
                 pick = Some(true);
             }
             if ui.button("Open folder").clicked() {
@@ -1887,25 +2007,25 @@ impl App {
                 reload = true;
             }
         });
-        ui.label(RichText::new(&self.skills_note).small().color(PRIMARY));
+        ui.label(RichText::new(&self.skills_note).small().color(primary()));
         ui.add_space(6.0);
         if self.skills.is_empty() {
-            Frame::new().fill(CARD).corner_radius(10).inner_margin(Margin::same(14)).show(ui, |ui| {
+            Frame::new().fill(card_bg()).corner_radius(10).inner_margin(Margin::same(14)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(RichText::new("No skills yet").font(scene::semi(14.0)).color(INK));
-                ui.label(RichText::new("Press Add skill files, or drop SKILL.md files or skill folders onto the window. They're copied into the app, so the originals can move.").small().color(MUTED));
+                ui.label(RichText::new("No skills yet").font(scene::semi(14.0)).color(ink()));
+                ui.label(RichText::new("Press Add skill files, or drop SKILL.md files or skill folders onto the window. They're copied into the app, so the originals can move.").small().color(muted()));
             });
         } else {
             ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 for k in &self.skills {
                     let users: Vec<String> = self.store.agents.iter().filter(|a| a.skills.contains(&k.id)).map(|a| a.name.clone()).collect();
                     let col = scene::cat_color(&k.cat);
-                    Frame::new().fill(Color32::WHITE).stroke(Stroke::new(1.0, LINE)).corner_radius(10).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
+                    Frame::new().fill(surface()).stroke(Stroke::new(1.0, line())).corner_radius(10).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
                             let (dot, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
                             ui.painter().circle_filled(dot.center(), 4.0, col);
-                            ui.label(RichText::new(&k.name).font(scene::semi(14.0)).color(INK));
+                            ui.label(RichText::new(&k.name).font(scene::semi(14.0)).color(ink()));
                             ui.label(RichText::new(&k.cat).small().color(col));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if ui.small_button("Remove").clicked() {
@@ -1917,9 +2037,9 @@ impl App {
                             });
                         });
                         if !k.desc.is_empty() {
-                            ui.label(RichText::new(&k.desc).small().color(MUTED));
+                            ui.label(RichText::new(&k.desc).small().color(muted()));
                         }
-                        ui.label(RichText::new(if users.is_empty() { "Not loaded by any agent".to_string() } else { format!("Used by {}", users.join(", ")) }).small().color(if users.is_empty() { MUTED } else { PRIMARY }));
+                        ui.label(RichText::new(if users.is_empty() { "Not loaded by any agent".to_string() } else { format!("Used by {}", users.join(", ")) }).small().color(if users.is_empty() { muted() } else { primary() }));
                     });
                     ui.add_space(4.0);
                 }
@@ -1961,7 +2081,7 @@ impl App {
         ui.horizontal(|ui| {
             heading(ui, "Outputs");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.add(soft_btn("Open folder", PRIMARY)).clicked() {
+                if ui.add(soft_btn("Open folder", primary())).clicked() {
                     let _ = std::fs::create_dir_all(&dir);
                     if let Err(e) = data::open_path(&dir) {
                         self.out_note = format!("Couldn't open the folder: {e}");
@@ -1969,13 +2089,13 @@ impl App {
                 }
             });
         });
-        ui.label(RichText::new(format!("Every finished task is saved in {} as a new file. Link a project folder in the Team tab's office card so agents update the same files instead.", data::short_path(&dir))).small().color(MUTED));
+        ui.label(RichText::new(format!("Every finished task is saved in {} as a new file. Link a project folder in the Team tab's office card so agents update the same files instead.", data::short_path(&dir))).small().color(muted()));
         if !self.out_note.is_empty() {
-            ui.label(RichText::new(&self.out_note).small().color(PRIMARY));
+            ui.label(RichText::new(&self.out_note).small().color(primary()));
         }
         ui.add_space(6.0);
         if self.outputs.is_empty() {
-            ui.label(RichText::new("Nothing yet. Give an agent a task, and the result shows up here.").color(MUTED));
+            ui.label(RichText::new("Nothing yet. Give an agent a task, and the result shows up here.").color(muted()));
             return;
         }
         let mut open: Option<std::path::PathBuf> = None;
@@ -1983,18 +2103,18 @@ impl App {
             for f in &self.outputs {
                 let ext = f.name.rsplit('.').next().unwrap_or("").to_uppercase();
                 let r = Frame::new()
-                    .fill(Color32::WHITE)
-                    .stroke(Stroke::new(1.0, LINE))
+                    .fill(surface())
+                    .stroke(Stroke::new(1.0, line()))
                     .corner_radius(10)
                     .inner_margin(Margin::symmetric(12, 8))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
-                            chip(ui, &ext, if ext == "MD" { TEAL } else { PRIMARY });
+                            chip(ui, &ext, if ext == "MD" { TEAL } else { primary() });
                             ui.vertical(|ui| {
-                                ui.label(RichText::new(&f.name).font(scene::semi(13.0)).color(INK));
+                                ui.label(RichText::new(&f.name).font(scene::semi(13.0)).color(ink()));
                                 let kb = (f.size as f64 / 1024.0).max(0.1);
-                                ui.label(RichText::new(format!("{} · {:.1} KB", data::ago(f.modified), kb)).small().color(MUTED));
+                                ui.label(RichText::new(format!("{} · {:.1} KB", data::ago(f.modified), kb)).small().color(muted()));
                             });
                         });
                     })
@@ -2022,20 +2142,20 @@ impl App {
         ui.horizontal(|ui| {
             heading(ui, "Project files");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.add(soft_btn("Open folder", PRIMARY)).clicked() {
+                if ui.add(soft_btn("Open folder", primary())).clicked() {
                     if let Err(e) = data::open_path(dir) {
                         self.out_note = format!("Couldn't open the folder: {e}");
                     }
                 }
             });
         });
-        ui.label(RichText::new(format!("{}'s agents read and update the files in {fname}. Before a file changes, its old version is kept in the hidden .agentstudio folder.", self.office_name(&self.office))).small().color(MUTED));
+        ui.label(RichText::new(format!("{}'s agents read and update the files in {fname}. Before a file changes, its old version is kept in the hidden .agentstudio folder.", self.office_name(&self.office))).small().color(muted()));
         if !self.out_note.is_empty() {
-            ui.label(RichText::new(&self.out_note).small().color(PRIMARY));
+            ui.label(RichText::new(&self.out_note).small().color(primary()));
         }
         ui.add_space(6.0);
         if self.proj_files.is_empty() {
-            ui.label(RichText::new("The folder is empty. Give an agent a task, and the files it writes show up here.").color(MUTED));
+            ui.label(RichText::new("The folder is empty. Give an agent a task, and the files it writes show up here.").color(muted()));
             return;
         }
         // who last touched each file
@@ -2050,18 +2170,18 @@ impl App {
             for f in &self.proj_files {
                 let ext = f.rel.rsplit_once('.').map(|x| x.1.to_uppercase()).unwrap_or_else(|| "FILE".into());
                 let r = Frame::new()
-                    .fill(Color32::WHITE)
-                    .stroke(Stroke::new(1.0, LINE))
+                    .fill(surface())
+                    .stroke(Stroke::new(1.0, line()))
                     .corner_radius(10)
                     .inner_margin(Margin::symmetric(12, 8))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
-                            chip(ui, &ext, if ext == "MD" { TEAL } else { PRIMARY });
+                            chip(ui, &ext, if ext == "MD" { TEAL } else { primary() });
                             ui.vertical(|ui| {
-                                ui.label(RichText::new(&f.rel).font(scene::semi(13.0)).color(INK));
+                                ui.label(RichText::new(&f.rel).font(scene::semi(13.0)).color(ink()));
                                 let who = by.get(&f.rel).map(|n| format!(" · last changed by {n}")).unwrap_or_default();
-                                ui.label(RichText::new(format!("{} · {}{who}", data::ago(f.modified), project::size_label(f.size))).small().color(MUTED));
+                                ui.label(RichText::new(format!("{} · {}{who}", data::ago(f.modified), project::size_label(f.size))).small().color(muted()));
                             });
                         });
                     })
@@ -2089,7 +2209,7 @@ impl App {
         let mut reread = false;
         let mut disconnect = false;
         let mut view: Option<std::path::PathBuf> = None;
-        egui::Window::new(RichText::new("Server room").font(scene::bold(17.0)).color(INK))
+        egui::Window::new(RichText::new("Server room").font(scene::bold(17.0)).color(ink()))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -2101,7 +2221,7 @@ impl App {
                 ui.label(
                     RichText::new("Connect your notes, such as an Obsidian vault, Logseq graph, or any folder of Markdown or text files. Before each task, agents go to the server room, find the notes that match it and use them in their work. The notes used are listed under the result. Your notes stay on this computer and are only read, never changed; the parts an agent uses are sent to its provider with the task.")
                         .small()
-                        .color(MUTED),
+                        .color(muted()),
                 );
                 ui.add_space(8.0);
                 match &self.brain {
@@ -2110,9 +2230,9 @@ impl App {
                             ui.label(RichText::new("●").color(GREEN));
                             ui.label(RichText::new(format!("{} · {} notes", self.brain_name(), b.notes.len())).font(scene::semi(14.0)));
                         });
-                        ui.label(RichText::new(data::short_path(&b.root)).small().color(MUTED));
+                        ui.label(RichText::new(data::short_path(&b.root)).small().color(muted()));
                         let users = self.store.agents.iter().filter(|a| !a.no_brain).count();
-                        ui.label(RichText::new(format!("{users} of {} agents use it. Turn it off for an agent in its settings.", self.store.agents.len())).small().color(MUTED));
+                        ui.label(RichText::new(format!("{users} of {} agents use it. Turn it off for an agent in its settings.", self.store.agents.len())).small().color(muted()));
                     }
                     None if self.brain_rx.is_some() => {
                         ui.horizontal(|ui| {
@@ -2154,7 +2274,7 @@ impl App {
                     if !self.brain_query.trim().is_empty() {
                         let hits = data::search_brain(&b, &self.brain_query, 5, 7000);
                         if hits.is_empty() {
-                            ui.label(RichText::new("No matching notes.").small().color(MUTED));
+                            ui.label(RichText::new("No matching notes.").small().color(muted()));
                         }
                         for h in hits {
                             if ui.link(h.title.clone()).on_hover_text(data::short_path(&h.path)).clicked() {
@@ -2189,7 +2309,7 @@ impl App {
         let mut open = true;
         let mut note: Option<String> = None;
         let screen = ctx.content_rect();
-        egui::Window::new(RichText::new(&v.name).font(scene::bold(15.0)).color(INK))
+        egui::Window::new(RichText::new(&v.name).font(scene::bold(15.0)).color(ink()))
             .id(egui::Id::unique("viewer"))
             .open(&mut open)
             .collapsible(false)
@@ -2203,12 +2323,12 @@ impl App {
                             note = Some(format!("Couldn't open it: {e}"));
                         }
                     }
-                    if ui.add(soft_btn("Show in folder", PRIMARY)).clicked() {
+                    if ui.add(soft_btn("Show in folder", primary())).clicked() {
                         if let Err(e) = data::show_in_folder(&v.path) {
                             note = Some(format!("Couldn't open the folder: {e}"));
                         }
                     }
-                    if ui.add(soft_btn("Save to Downloads", PRIMARY)).clicked() {
+                    if ui.add(soft_btn("Save to Downloads", primary())).clicked() {
                         note = Some(match data::download(&v.path) {
                             Ok(d) => format!("Saved a copy to {}", data::short_path(&d)),
                             Err(e) => format!("Couldn't save a copy: {e}"),
@@ -2220,10 +2340,10 @@ impl App {
                     }
                 });
                 if !v.note.is_empty() {
-                    ui.label(RichText::new(&v.note).small().color(PRIMARY));
+                    ui.label(RichText::new(&v.note).small().color(primary()));
                 }
                 ui.add_space(6.0);
-                Frame::new().fill(CARD).corner_radius(10).inner_margin(Margin::same(12)).stroke(Stroke::new(1.0, LINE)).show(ui, |ui| {
+                Frame::new().fill(card_bg()).corner_radius(10).inner_margin(Margin::same(12)).stroke(Stroke::new(1.0, line())).show(ui, |ui| {
                     ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
                         let mut t = v.text.as_str();
                         let mut te = TextEdit::multiline(&mut t).desired_width(f32::INFINITY).frame(Frame::NONE);
@@ -2285,14 +2405,14 @@ impl App {
         let mut choice: Option<u8> = None;
         let modal = egui::Modal::new(Id::unique("folder")).show(ctx, |ui| {
             ui.set_width(460.0);
-            ui.label(RichText::new(format!("Where should {oname} keep its work?")).font(scene::bold(18.0)).color(INK));
+            ui.label(RichText::new(format!("Where should {oname} keep its work?")).font(scene::bold(18.0)).color(ink()));
             ui.add_space(6.0);
             ui.label("Link a project folder and the agents in this office work on the files in it: they read what's there and update the same files instead of making new ones each time.");
             ui.add_space(4.0);
-            ui.label(RichText::new("Before an agent changes a file, the old version is kept, and you can undo an agent's changes. Agents only write inside this folder.").small().color(MUTED));
+            ui.label(RichText::new("Before an agent changes a file, the old version is kept, and you can undo an agent's changes. Agents only write inside this folder.").small().color(muted()));
             if n > 0 {
                 ui.add_space(4.0);
-                ui.label(RichText::new(format!("{n} task{} will start once you choose.", if n == 1 { "" } else { "s" })).small().color(MUTED));
+                ui.label(RichText::new(format!("{n} task{} will start once you choose.", if n == 1 { "" } else { "s" })).small().color(muted()));
             }
             if !self.folder_note.is_empty() {
                 ui.label(RichText::new(&self.folder_note).small().color(RED));
@@ -2302,11 +2422,11 @@ impl App {
                 if ui.add(primary_btn("Link a folder...")).on_hover_text("Use a folder you already have, such as an existing project").clicked() {
                     choice = Some(0);
                 }
-                if ui.add(soft_btn("Create a new folder...", PRIMARY)).on_hover_text("Pick where it goes; it's named after the office's project").clicked() {
+                if ui.add(soft_btn("Create a new folder...", primary())).on_hover_text("Pick where it goes; it's named after the office's project").clicked() {
                     choice = Some(1);
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.add(egui::Button::new(RichText::new("Not now").color(MUTED)).frame(false)).on_hover_text("Save results to the Outputs folder instead. You can link a folder later in the office card.").clicked() {
+                    if ui.add(egui::Button::new(RichText::new("Not now").color(muted())).frame(false)).on_hover_text("Save results to the Outputs folder instead. You can link a folder later in the office card.").clicked() {
                         choice = Some(2);
                     }
                 });
@@ -2366,11 +2486,11 @@ impl App {
             .collect();
         feed.sort_by(|a, b| b.4.cmp(&a.4));
         feed.truncate(5);
-        Frame::new().fill(scene::light(accent, 0.92)).stroke(Stroke::new(1.0, scene::light(accent, 0.6))).corner_radius(12).inner_margin(Margin::same(14)).show(ui, |ui| {
+        Frame::new().fill(tint(accent, 0.92)).stroke(Stroke::new(1.0, tint(accent, 0.6))).corner_radius(12).inner_margin(Margin::same(14)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             let Some(o) = self.store.offices.iter_mut().find(|o| o.id == oid) else { return };
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Office").small().color(MUTED));
+                ui.label(RichText::new("Office").small().color(muted()));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if can_delete {
                         let r = ui.add_enabled(crew_n == 0, egui::Button::new(RichText::new("Close office").small().color(RED)).frame(false));
@@ -2384,27 +2504,27 @@ impl App {
                 self.dirty = true;
             }
             ui.add_space(4.0);
-            ui.label(RichText::new("Project").small().color(MUTED));
+            ui.label(RichText::new("Project").small().color(muted()));
             if ui.add(TextEdit::multiline(&mut o.project).desired_rows(2).desired_width(f32::INFINITY).hint_text("What is this office working on? Every agent here sees it.")).changed() {
                 self.dirty = true;
             }
             ui.add_space(4.0);
-            ui.label(RichText::new("Project folder").small().color(MUTED));
+            ui.label(RichText::new("Project folder").small().color(muted()));
             let folder = std::path::PathBuf::from(o.folder.trim());
             if o.folder.trim().is_empty() {
                 ui.horizontal_wrapped(|ui| {
-                    if ui.add(soft_btn("Link a folder", PRIMARY)).on_hover_text("Agents here read and update the files in it").clicked() {
+                    if ui.add(soft_btn("Link a folder", primary())).on_hover_text("Agents here read and update the files in it").clicked() {
                         folder_act = Some(0);
                     }
-                    if ui.add(soft_btn("Create a new folder", PRIMARY)).clicked() {
+                    if ui.add(soft_btn("Create a new folder", primary())).clicked() {
                         folder_act = Some(1);
                     }
                 });
-                ui.label(RichText::new("Until you link one, results are saved to Outputs as new files.").small().color(MUTED));
+                ui.label(RichText::new("Until you link one, results are saved to Outputs as new files.").small().color(muted()));
             } else {
                 let fname = folder.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| o.folder.clone());
                 ui.horizontal_wrapped(|ui| {
-                    let col = if folder.is_dir() { INK } else { RED };
+                    let col = if folder.is_dir() { ink() } else { RED };
                     ui.label(RichText::new(fname.clone()).font(scene::semi(13.5)).color(col)).on_hover_text(data::short_path(&folder));
                     if ui.small_button("Open").clicked() {
                         folder_act = Some(2);
@@ -2434,14 +2554,14 @@ impl App {
                     });
                 }
                 None => {
-                    ui.label(RichText::new("Hire a Manager to split this project across the team. Without one, start agents one at a time.").small().color(MUTED));
+                    ui.label(RichText::new("Hire a Manager to split this project across the team. Without one, start agents one at a time.").small().color(muted()));
                 }
             }
             if !others.is_empty() {
                 ui.add_space(8.0);
                 ui.separator();
                 ui.label(RichText::new("Connected offices").font(scene::semi(13.5)));
-                ui.label(RichText::new("Connect offices working on different parts of the same project. They see each other's work, can hand off to each other, and managers can assign across them.").small().color(MUTED));
+                ui.label(RichText::new("Connect offices working on different parts of the same project. They see each other's work, can hand off to each other, and managers can assign across them.").small().color(muted()));
                 ui.horizontal_wrapped(|ui| {
                     for (id, name, on) in &others {
                         let mut v = *on;
@@ -2452,14 +2572,14 @@ impl App {
                 });
                 if !mine.is_empty() {
                     let n = managers.len();
-                    let r = ui.add_enabled(n > 1, soft_btn(&format!("Kick off all connected offices ({n} manager{})", if n == 1 { "" } else { "s" }), PRIMARY));
+                    let r = ui.add_enabled(n > 1, soft_btn(&format!("Kick off all connected offices ({n} manager{})", if n == 1 { "" } else { "s" }), primary()));
                     if r.on_disabled_hover_text("Needs a manager and a project in at least two connected offices").on_hover_text("Every connected office's manager plans their part at the same time").clicked() {
                         kick_all = true;
                     }
                     if !feed.is_empty() {
-                        ui.label(RichText::new("Latest from connected offices").small().color(MUTED));
+                        ui.label(RichText::new("Latest from connected offices").small().color(muted()));
                         for (aid, ooid, name, oname, at) in &feed {
-                            let r = ui.add(egui::Button::new(RichText::new(format!("{name} · {oname} · {}", data::ago(*at))).small().color(PRIMARY)).frame(false));
+                            let r = ui.add(egui::Button::new(RichText::new(format!("{name} · {oname} · {}", data::ago(*at))).small().color(primary())).frame(false));
                             if r.on_hover_text("Open their work").clicked() {
                                 jump = Some((ooid.clone(), aid.clone()));
                             }
@@ -2525,10 +2645,10 @@ impl App {
             let crew: Vec<Agent> = self.crew(&self.office).into_iter().cloned().collect();
             if crew.is_empty() {
                 heading(ui, "No one here yet");
-                ui.label(RichText::new("Hire agents to fill the desks. Give each a role, instructions, a look and skills from your library, then watch them work, meet and take breaks.").color(MUTED));
+                ui.label(RichText::new("Hire agents to fill the desks. Give each a role, instructions, a look and skills from your library, then watch them work, meet and take breaks.").color(muted()));
             } else {
                 heading(ui, "Team");
-                ui.label(RichText::new("Pick an agent, or click their desk, to give them a task. Drag a skill onto a desk to load it.").small().color(MUTED));
+                ui.label(RichText::new("Pick an agent, or click their desk, to give them a task. Drag a skill onto a desk to load it.").small().color(muted()));
             }
             ui.add_space(6.0);
             let mut pick = None;
@@ -2539,7 +2659,7 @@ impl App {
                         let (rect, _) = ui.allocate_exact_size(vec2(44.0, 44.0), Sense::hover());
                         scene::avatar(ui.painter(), rect, look(a), Self::is_manager(a), now);
                         ui.vertical(|ui| {
-                            ui.label(RichText::new(&a.name).font(scene::semi(15.5)).color(INK));
+                            ui.label(RichText::new(&a.name).font(scene::semi(15.5)).color(ink()));
                             let mut sub = a.role.clone();
                             if Self::is_manager(a) {
                                 sub.push_str("  →  whole team");
@@ -2550,7 +2670,7 @@ impl App {
                                     sub.push_str(&format!("  →  {}", h.name));
                                 }
                             }
-                            ui.label(RichText::new(sub).small().color(MUTED));
+                            ui.label(RichText::new(sub).small().color(muted()));
                         });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| chip(ui, &st, col));
                     });
@@ -2568,7 +2688,7 @@ impl App {
                 let mut chosen = None;
                 ui.horizontal_wrapped(|ui| {
                     for k in data::KINDS.iter().filter(|k| k.key != "custom") {
-                        if ui.add(soft_btn(k.role, PRIMARY)).on_hover_text(k.ins).clicked() {
+                        if ui.add(soft_btn(k.role, primary())).on_hover_text(k.ins).clicked() {
                             chosen = Some(k.key);
                         }
                     }
@@ -2578,7 +2698,7 @@ impl App {
                 }
             }
             ui.add_space(12.0);
-            ui.label(RichText::new(&self.skills_note).small().color(MUTED));
+            ui.label(RichText::new(&self.skills_note).small().color(muted()));
         });
     }
 
@@ -2587,7 +2707,7 @@ impl App {
         let (st, col) = self.status(id);
         let busy = self.rt.get(id).map(|r| r.busy).unwrap_or(false);
         let is_chat_run = self.rt.get(id).map(|r| r.chat).unwrap_or(false);
-        if ui.add(egui::Button::new(RichText::new("←  Team").color(MUTED)).frame(false)).clicked() {
+        if ui.add(egui::Button::new(RichText::new("←  Team").color(muted())).frame(false)).clicked() {
             self.select(None);
         }
         ui.add_space(4.0);
@@ -2595,8 +2715,8 @@ impl App {
             let (rect, _) = ui.allocate_exact_size(vec2(56.0, 56.0), Sense::hover());
             scene::avatar(ui.painter(), rect, look(&a), Self::is_manager(&a), now);
             ui.vertical(|ui| {
-                ui.label(RichText::new(&a.name).font(scene::bold(20.0)).color(INK));
-                ui.label(RichText::new(&a.role).color(MUTED));
+                ui.label(RichText::new(&a.name).font(scene::bold(20.0)).color(ink()));
+                ui.label(RichText::new(&a.role).color(muted()));
                 let pv = Self::provider_of(&a);
                 let line = if pv == "anthropic" {
                     let m = if a.model.is_empty() { self.store.settings.model.clone() } else { a.model.clone() };
@@ -2611,17 +2731,17 @@ impl App {
                     format!("{} · {m}", data::provider(pv).short)
                 };
                 let warn = !self.ready(pv) || (pv != "anthropic" && !Self::is_cli(pv) && a.model.is_empty());
-                ui.label(RichText::new(if warn { format!("{line} · demo until set up") } else { line }).small().color(if warn { AMBER } else { MUTED }));
+                ui.label(RichText::new(if warn { format!("{line} · demo until set up") } else { line }).small().color(if warn { AMBER } else { muted() }));
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| chip(ui, &st, col));
         });
-        ui.label(RichText::new(&a.ins).small().color(MUTED));
+        ui.label(RichText::new(&a.ins).small().color(muted()));
         ui.add_space(4.0);
         let mut remove = None;
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Skills").font(scene::semi(13.0)).color(INK));
+            ui.label(RichText::new("Skills").font(scene::semi(13.0)).color(ink()));
             if a.skills.is_empty() {
-                ui.label(RichText::new("None loaded. Edit the agent or drag a skill onto the desk.").small().color(MUTED));
+                ui.label(RichText::new("None loaded. Edit the agent or drag a skill onto the desk.").small().color(muted()));
             }
             for s in &a.skills {
                 let cat = self.skill(s).map(|k| k.cat.clone()).unwrap_or_default();
@@ -2640,9 +2760,9 @@ impl App {
         ui.horizontal(|ui| {
             for (t, label) in [(Tab::Task, "Task"), (Tab::Chat, "Chat")] {
                 let on = self.tab == t;
-                let r = ui.add(egui::Button::new(RichText::new(label).font(scene::semi(14.5)).color(if on { INK } else { MUTED })).frame(false).min_size(vec2(64.0, 32.0)));
+                let r = ui.add(egui::Button::new(RichText::new(label).font(scene::semi(14.5)).color(if on { ink() } else { muted() })).frame(false).min_size(vec2(64.0, 32.0)));
                 if on {
-                    ui.painter().line_segment([r.rect.left_bottom(), r.rect.right_bottom()], Stroke::new(2.5, PRIMARY));
+                    ui.painter().line_segment([r.rect.left_bottom(), r.rect.right_bottom()], Stroke::new(2.5, primary()));
                 }
                 if r.clicked() {
                     self.tab = t;
@@ -2693,7 +2813,7 @@ impl App {
             }
             ui.add_space(4.0);
             if manager {
-                ui.label(RichText::new("Plans in the meeting room, then hands each teammate their part. Their tasks are filled in from the plan.").small().color(MUTED));
+                ui.label(RichText::new("Plans in the meeting room, then hands each teammate their part. Their tasks are filled in from the plan.").small().color(muted()));
             } else {
                 ui.horizontal(|ui| {
                     ui.label("When done, pass the result to");
@@ -2741,7 +2861,7 @@ impl App {
                     self.stop(id, now);
                 }
                 if let Some(f) = self.rt.get(id).filter(|r| r.busy).and_then(|r| r.from.clone()) {
-                    ui.label(RichText::new(format!("Picked up work from {f}")).small().color(PRIMARY));
+                    ui.label(RichText::new(format!("Picked up work from {f}")).small().color(primary()));
                 }
             });
             ui.add_space(8.0);
@@ -2758,11 +2878,11 @@ impl App {
             });
             let text = self.result_text(id, a);
             let empty = a.out.is_empty() && !running && self.rt.get(id).map(|r| r.err.is_empty()).unwrap_or(true);
-            Frame::new().fill(CARD).corner_radius(10).inner_margin(Margin::same(12)).stroke(Stroke::new(1.0, LINE)).show(ui, |ui| {
+            Frame::new().fill(card_bg()).corner_radius(10).inner_margin(Margin::same(12)).stroke(Stroke::new(1.0, line())).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.set_min_height(120.0);
                 if empty {
-                    ui.label(RichText::new(format!("No results yet. Give {} a task and press {}.", a.name, if manager { "Plan and delegate" } else { "Start work" })).color(MUTED));
+                    ui.label(RichText::new(format!("No results yet. Give {} a task and press {}.", a.name, if manager { "Plan and delegate" } else { "Start work" })).color(muted()));
                 } else {
                     let mut t = text.as_str();
                     ui.add(TextEdit::multiline(&mut t).desired_width(f32::INFINITY).frame(Frame::NONE));
@@ -2785,13 +2905,13 @@ impl App {
             }
             if !running {
                 if let Some(t) = a.out_at {
-                    ui.label(RichText::new(format!("Finished {}{}", data::ago(t), if a.demo { " · demo run" } else { "" })).small().color(MUTED));
+                    ui.label(RichText::new(format!("Finished {}{}", data::ago(t), if a.demo { " · demo run" } else { "" })).small().color(muted()));
                 }
                 if !a.changes.is_empty() {
                     let dir = self.folder_of(&a.office);
                     let mut undo = false;
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("In the project folder:").small().color(MUTED));
+                        ui.label(RichText::new("In the project folder:").small().color(muted()));
                         for c in &a.changes {
                             let what = if c.conflict {
                                 "saved beside it: someone else changed the file meanwhile"
@@ -2828,7 +2948,7 @@ impl App {
                     }
                 } else if !a.out_files.is_empty() {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("Saved to Outputs:").small().color(MUTED));
+                        ui.label(RichText::new("Saved to Outputs:").small().color(muted()));
                         for n in &a.out_files {
                             if ui.link(RichText::new(n).small()).on_hover_text("View it").clicked() {
                                 self.view(&data::outputs_dir().join(n));
@@ -2836,7 +2956,7 @@ impl App {
                         }
                     });
                 } else if a.demo && self.folder_of(&a.office).is_some() {
-                    ui.label(RichText::new("Demo runs don't write to your project folder.").small().color(MUTED));
+                    ui.label(RichText::new("Demo runs don't write to your project folder.").small().color(muted()));
                 }
             }
         });
@@ -2886,9 +3006,9 @@ impl App {
             for (i, (_, label)) in st.iter().enumerate() {
                 let (rect, _) = ui.allocate_exact_size(vec2(w, 30.0), Sense::hover());
                 let (c, tc) = match ci {
-                    Some(c) if c == i && cur != "done" => (GOLD, INK),
-                    Some(c) if i <= c => (PRIMARY, INK),
-                    _ => (LINE, MUTED),
+                    Some(c) if c == i && cur != "done" => (GOLD, ink()),
+                    Some(c) if i <= c => (primary(), ink()),
+                    _ => (line(), muted()),
                 };
                 ui.painter().rect_filled(egui::Rect::from_min_size(rect.min, vec2(w, 4.0)), 2.0, c);
                 ui.painter().text(rect.left_top() + vec2(2.0, 9.0), Align2::LEFT_TOP, *label, FontId::proportional(12.5), tc);
@@ -2905,7 +3025,7 @@ impl App {
                     "Say hi to {}. They know their role, their office's project, their skills{}, so you can ask about their work, give feedback or brainstorm.",
                     a.name,
                     if a.out.is_empty() { "" } else { " and their last result" }
-                )).color(MUTED));
+                )).color(muted()));
             }
             let maxw = ui.available_width() * 0.85;
             for m in &a.chat {
@@ -2975,7 +3095,7 @@ impl App {
         let modal = egui::Modal::new(Id::unique("hire")).show(ctx, |ui| {
             ui.set_width(width);
             let t = if d.editing.is_some() { format!("Edit {}", d.draft.name) } else { format!("Hire an agent for {}", self.cur_office().name) };
-            ui.label(RichText::new(t).font(scene::bold(20.0)).color(INK));
+            ui.label(RichText::new(t).font(scene::bold(20.0)).color(ink()));
             ui.add_space(6.0);
             ui.horizontal_top(|ui| {
                 // left: identity and look
@@ -3045,8 +3165,8 @@ impl App {
                 // right: skills
                 ui.vertical(|ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Skill library").font(scene::bold(16.0)).color(scene::BRAND));
-                        ui.label(RichText::new(format!("{} skill{} · drag into the loadout, or double-click", self.skills.len(), if self.skills.len() == 1 { "" } else { "s" })).small().color(MUTED));
+                        ui.label(RichText::new("Skill library").font(scene::bold(16.0)).color(brand()));
+                        ui.label(RichText::new(format!("{} skill{} · drag into the loadout, or double-click", self.skills.len(), if self.skills.len() == 1 { "" } else { "s" })).small().color(muted()));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui.button("+ Add skills").on_hover_text("Pick SKILL.md or other .md files. You can also drop files or folders onto the window.").clicked() {
                                 d.pick = true;
@@ -3054,10 +3174,10 @@ impl App {
                         });
                     });
                     if self.skills.is_empty() {
-                        Frame::new().fill(CARD).corner_radius(10).inner_margin(Margin::same(12)).show(ui, |ui| {
+                        Frame::new().fill(card_bg()).corner_radius(10).inner_margin(Margin::same(12)).show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            ui.label(RichText::new("No skills yet").font(scene::semi(14.0)).color(INK));
-                            ui.label(RichText::new("A skill is a Markdown file (usually SKILL.md) with instructions an agent should follow. Press + Add skills, or drop SKILL.md files or skill folders anywhere on the window. They're copied into the app, so the originals can move.").small().color(MUTED));
+                            ui.label(RichText::new("No skills yet").font(scene::semi(14.0)).color(ink()));
+                            ui.label(RichText::new("A skill is a Markdown file (usually SKILL.md) with instructions an agent should follow. Press + Add skills, or drop SKILL.md files or skill folders anywhere on the window. They're copied into the app, so the originals can move.").small().color(muted()));
                         });
                     }
                     ui.add(TextEdit::singleline(&mut d.search).hint_text("Search skills").desired_width(f32::INFINITY));
@@ -3090,8 +3210,8 @@ impl App {
                             let col = scene::cat_color(&s.cat);
                             let r = ui.dnd_drag_source(Id::unique(("skill", &s.id)), SkillDrag(s.id.clone()), |ui| {
                                 Frame::new()
-                                    .fill(if loaded { CARD } else { Color32::WHITE })
-                                    .stroke(Stroke::new(1.0, if loaded { LINE } else { scene::light(col, 0.55) }))
+                                    .fill(if loaded { card_bg() } else { surface() })
+                                    .stroke(Stroke::new(1.0, if loaded { line() } else { tint(col, 0.55) }))
                                     .corner_radius(8)
                                     .inner_margin(Margin::symmetric(10, 6))
                                     .show(ui, |ui| {
@@ -3099,14 +3219,14 @@ impl App {
                                         ui.horizontal(|ui| {
                                             let (dot, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
                                             ui.painter().circle_filled(dot.center(), 4.0, col);
-                                            ui.label(RichText::new(&s.name).font(scene::semi(14.0)).color(if loaded { MUTED } else { INK }));
+                                            ui.label(RichText::new(&s.name).font(scene::semi(14.0)).color(if loaded { muted() } else { ink() }));
                                             ui.label(RichText::new(&s.cat).small().color(col));
                                             if loaded {
-                                                ui.label(RichText::new("loaded").small().color(MUTED));
+                                                ui.label(RichText::new("loaded").small().color(muted()));
                                             }
                                         });
                                         let short: String = s.desc.chars().take(110).collect();
-                                        ui.label(RichText::new(if s.desc.chars().count() > 110 { format!("{short}...") } else { short }).small().color(MUTED));
+                                        ui.label(RichText::new(if s.desc.chars().count() > 110 { format!("{short}...") } else { short }).small().color(muted()));
                                     });
                             });
                             let resp = r.response.on_hover_text(&s.desc);
@@ -3117,16 +3237,16 @@ impl App {
                     });
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Loadout").font(scene::bold(14.0)).color(PRIMARY));
-                        ui.label(RichText::new(format!("{}/8 · click a chip to remove", d.draft.skills.len())).small().color(MUTED));
+                        ui.label(RichText::new("Loadout").font(scene::bold(14.0)).color(primary()));
+                        ui.label(RichText::new(format!("{}/8 · click a chip to remove", d.draft.skills.len())).small().color(muted()));
                     });
                     let mut remove = None;
                     let (_, dropped) = ui.dnd_drop_zone::<SkillDrag, ()>(
-                        Frame::new().fill(scene::light(PRIMARY, 0.94)).stroke(Stroke::new(1.5, scene::light(PRIMARY, 0.45))).corner_radius(10).inner_margin(Margin::same(10)),
+                        Frame::new().fill(tint(primary(), 0.94)).stroke(Stroke::new(1.5, tint(primary(), 0.45))).corner_radius(10).inner_margin(Margin::same(10)),
                         |ui| {
                             ui.set_min_size(vec2(ui.available_width(), 64.0));
                             if d.draft.skills.is_empty() {
-                                ui.label(RichText::new("Drag skills here. Each one is added to the agent's instructions.").color(MUTED));
+                                ui.label(RichText::new("Drag skills here. Each one is added to the agent's instructions.").color(muted()));
                             }
                             ui.horizontal_wrapped(|ui| {
                                 for s in &d.draft.skills {
@@ -3149,7 +3269,7 @@ impl App {
                     if let Some(s) = remove {
                         d.draft.skills.retain(|k| *k != s);
                     }
-                    ui.label(RichText::new(&self.skills_note).small().color(MUTED));
+                    ui.label(RichText::new(&self.skills_note).small().color(muted()));
                     let pv = Self::provider_of(&d.draft);
                     let anthropic = pv == "anthropic";
                     ui.add_enabled_ui(anthropic, |ui| {
@@ -3208,16 +3328,16 @@ impl App {
                                     ui.selectable_value(&mut d.draft.effort, e.to_string(), *e);
                                 }
                             });
-                            ui.label(RichText::new("Higher effort thinks longer and costs more. Medium suits most tasks.").small().color(MUTED));
+                            ui.label(RichText::new("Higher effort thinks longer and costs more. Medium suits most tasks.").small().color(muted()));
                         });
                     } else if Self::is_cli(pv) && !self.ready(pv) {
                         ui.label(RichText::new(format!("{} isn't installed on this computer, so this agent runs the demo. {}", data::provider(pv).short, data::provider(pv).setup)).small().color(AMBER));
                     } else if Self::is_cli(pv) {
-                        ui.label(RichText::new("Uses your subscription sign-in, no API key. Replies come in larger chunks and count toward your plan's usage limits.").small().color(MUTED));
+                        ui.label(RichText::new("Uses your subscription sign-in, no API key. Replies come in larger chunks and count toward your plan's usage limits.").small().color(muted()));
                     } else if !self.ready(pv) {
                         ui.label(RichText::new(format!("{} isn't set up yet, so this agent runs the demo. Add it in Settings, then press Load models.", data::provider(pv).name)).small().color(AMBER));
                     } else if self.store.settings.models.get(pv).map(|m| m.is_empty()).unwrap_or(true) {
-                        ui.label(RichText::new("Type a model id, or press Load models in Settings to pick from a list.").small().color(MUTED));
+                        ui.label(RichText::new("Type a model id, or press Load models in Settings to pick from a list.").small().color(muted()));
                     }
                     let has_brain = self.brain.is_some();
                     let mut use_brain = !d.draft.no_brain;
@@ -3228,7 +3348,7 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Result file").font(scene::semi(14.0)));
                         egui::ComboBox::from_id_salt("dfmt").width(200.0).height(360.0).selected_text(export::label(&d.draft.fmt)).show_ui(ui, |ui| {
-                            ui.label(RichText::new("Documents and data").small().color(MUTED));
+                            ui.label(RichText::new("Documents and data").small().color(muted()));
                             for (e, l) in export::DOC_FORMATS {
                                 let cur = export::norm(&d.draft.fmt) == *e;
                                 if ui.selectable_label(cur, *l).clicked() {
@@ -3236,14 +3356,14 @@ impl App {
                                 }
                             }
                             ui.separator();
-                            ui.label(RichText::new("Code").small().color(MUTED));
+                            ui.label(RichText::new("Code").small().color(muted()));
                             for (e, l, _) in export::CODE_FORMATS {
                                 if ui.selectable_label(d.draft.fmt == *e, *l).clicked() {
                                     d.draft.fmt = e.to_string();
                                 }
                             }
                         });
-                        ui.label(RichText::new("A task can ask for another, e.g. \"as a PDF\" or \"in Python\".").small().color(MUTED));
+                        ui.label(RichText::new("A task can ask for another, e.g. \"as a PDF\" or \"in Python\".").small().color(muted()));
                     });
                     if d.draft.kind == "manager" {
                         let mut can = !d.draft.no_hire;
@@ -3320,7 +3440,7 @@ impl App {
         let mut recheck = false;
         let notes = self.model_notes.clone();
         let clis = self.clis.clone();
-        egui::Window::new(RichText::new("Settings").font(scene::bold(17.0)).color(INK))
+        egui::Window::new(RichText::new("Settings").font(scene::bold(17.0)).color(ink()))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -3330,11 +3450,22 @@ impl App {
               let max_h = (ctx.content_rect().height() - 140.0).max(240.0);
               ScrollArea::vertical().max_height(max_h).min_scrolled_height(max_h.min(600.0)).auto_shrink([false, true]).show(ui, |ui| {
                 let s = &mut self.store.settings;
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Appearance").font(scene::semi(15.0)));
+                    for (k, l) in [("light", "Light"), ("dark", "Dark"), ("system", "Same as system")] {
+                        if ui.selectable_label(s.theme == k, l).clicked() && s.theme != k {
+                            s.theme = k.into();
+                            ctx.set_theme(theme_pref(k));
+                            self.dirty = true;
+                        }
+                    }
+                });
+                ui.add_space(6.0);
                 ui.label(RichText::new("Providers").font(scene::semi(15.0)));
                 ui.label(RichText::new(format!(
                     "Add a key for each provider you want to use, or use a subscription you already pay for through the providers marked (subscription). Press Load models to see what's available. Pick each agent's provider and model when you hire or edit them. Keys are saved in plain text in {}. An empty key falls back to its environment variable.",
                     data::short_path(&data::data_path())
-                )).small().color(MUTED));
+                )).small().color(muted()));
                 ui.add_space(4.0);
                 egui::Grid::new("providers").num_columns(4).spacing(vec2(8.0, 6.0)).show(ui, |ui| {
                     for p in data::PROVIDERS {
@@ -3351,7 +3482,7 @@ impl App {
                             if ui.button("Check again").on_hover_text("Look for the tool again after installing it").clicked() {
                                 recheck = true;
                             }
-                            ui.label(RichText::new("uses your sign-in").small().color(MUTED)).on_hover_text(p.setup);
+                            ui.label(RichText::new("uses your sign-in").small().color(muted())).on_hover_text(p.setup);
                             ui.end_row();
                             continue;
                         }
@@ -3367,7 +3498,7 @@ impl App {
                             self.dirty = true;
                         }
                         if p.key == "anthropic" {
-                            ui.label(RichText::new(format!("{} Claude models", data::MODELS.len())).small().color(MUTED)).on_hover_text("Built in: no need to load them");
+                            ui.label(RichText::new(format!("{} Claude models", data::MODELS.len())).small().color(muted())).on_hover_text("Built in: no need to load them");
                             ui.label("");
                         } else {
                             if ui.button("Load models").clicked() {
@@ -3376,7 +3507,7 @@ impl App {
                             let n = s.models.get(p.key).map(|m| m.len()).unwrap_or(0);
                             let note = notes.get(p.key).cloned().unwrap_or_else(|| if n > 0 { format!("{n} models saved") } else { String::new() });
                             let bad = !note.is_empty() && !note.contains("model") && note != "Loading...";
-                            ui.label(RichText::new(note).small().color(if bad { RED } else { MUTED }));
+                            ui.label(RichText::new(note).small().color(if bad { RED } else { muted() }));
                         }
                         ui.end_row();
                     }
@@ -3387,11 +3518,11 @@ impl App {
                     ui.add_space(4.0);
                     ui.label(RichText::new("Use a subscription instead of a key").font(scene::semi(14.0)));
                     for p in missing {
-                        ui.label(RichText::new(format!("{}: {}", p.name, p.setup)).small().color(MUTED));
+                        ui.label(RichText::new(format!("{}: {}", p.name, p.setup)).small().color(muted()));
                     }
-                    ui.label(RichText::new("Then press Check again. Grok has no official tool that uses a subscription, so it needs an API key.").small().color(MUTED));
+                    ui.label(RichText::new("Then press Check again. Grok has no official tool that uses a subscription, so it needs an API key.").small().color(muted()));
                 }
-                ui.label(RichText::new("Get keys at console.anthropic.com, platform.openai.com, aistudio.google.com and console.x.ai. Ollama runs models on your own computer and needs no key. Web search and effort work with Claude models only. Skills are managed in the Skills tab.").small().color(MUTED));
+                ui.label(RichText::new("Get keys at console.anthropic.com, platform.openai.com, aistudio.google.com and console.x.ai. Ollama runs models on your own computer and needs no key. Web search and effort work with Claude models only. Skills are managed in the Skills tab.").small().color(muted()));
               });
             });
         if let Some(p) = load {
@@ -3409,6 +3540,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let now = ctx.input(|i| i.time);
+        DARK_ON.store(ctx.theme() == Theme::Dark, Ordering::Relaxed);
         self.tick(&ctx, now);
         // skills dropped onto the window go into the library
         let dropped: Vec<std::path::PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
@@ -3424,20 +3556,20 @@ impl eframe::App for App {
             self.toast = None;
         }
         egui::Panel::top("top")
-            .frame(Frame::new().fill(PANEL).inner_margin(Margin::symmetric(16, 10)).stroke(Stroke::new(1.0, LINE)))
+            .frame(Frame::new().fill(panel()).inner_margin(Margin::symmetric(16, 10)).stroke(Stroke::new(1.0, line())))
             .show(ui, |ui| self.top_bar(ui, now));
         egui::Panel::right("side")
             .default_size(420.0)
             .size_range(340.0..=620.0)
             .resizable(true)
-            .frame(Frame::new().fill(PANEL).inner_margin(Margin::same(16)).stroke(Stroke::new(1.0, LINE)))
+            .frame(Frame::new().fill(panel()).inner_margin(Margin::same(16)).stroke(Stroke::new(1.0, line())))
             .show(ui, |ui| self.side(ui, now));
         // added after the side panel, so it sits under the office floor only
         let folded = self.store.settings.msg_collapsed;
         egui::Panel::bottom("messages")
-            .frame(Frame::new().fill(PANEL).inner_margin(if folded { Margin::symmetric(16, 5) } else { Margin::symmetric(16, 10) }).stroke(Stroke::new(1.0, LINE)))
+            .frame(Frame::new().fill(panel()).inner_margin(if folded { Margin::symmetric(16, 5) } else { Margin::symmetric(16, 10) }).stroke(Stroke::new(1.0, line())))
             .show(ui, |ui| self.message_bar(ui, now));
-        egui::CentralPanel::default().frame(Frame::new().fill(scene::BG)).show(ui, |ui| self.scene_ui(ui, now));
+        egui::CentralPanel::default().frame(Frame::new().fill(pal().bg)).show(ui, |ui| self.scene_ui(ui, now));
         if self.dialog.is_some() {
             self.dialog_ui(&ctx, now);
         }
@@ -3483,12 +3615,12 @@ fn look(a: &Agent) -> scene::Look {
 }
 
 fn heading(ui: &mut egui::Ui, t: &str) {
-    ui.label(RichText::new(t).font(scene::bold(16.0)).color(INK));
+    ui.label(RichText::new(t).font(scene::bold(16.0)).color(ink()));
 }
 
 fn primary_btn(t: &str) -> egui::Button<'static> {
     egui::Button::new(RichText::new(t.to_string()).font(scene::semi(14.0)).color(Color32::WHITE))
-        .fill(PRIMARY)
+        .fill(primary())
         .stroke(Stroke::NONE)
         .corner_radius(8)
         .min_size(vec2(0.0, 34.0))
@@ -3519,14 +3651,14 @@ fn chevron(p: &egui::Painter, c: egui::Pos2, up: bool, col: Color32) {
 /// The top bar's Messages button: a chat bubble, the word, and a badge for new replies.
 fn chat_button(ui: &mut egui::Ui, unread: usize, open: bool) -> egui::Response {
     let font = scene::semi(14.0);
-    let g = ui.painter().layout_no_wrap("Messages".into(), font, PRIMARY);
+    let g = ui.painter().layout_no_wrap("Messages".into(), font, primary());
     let size = vec2(g.size().x + 50.0, 34.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let hover = resp.hovered();
-    let fill = if open { scene::light(PRIMARY, 0.78) } else if hover { scene::light(PRIMARY, 0.84) } else { scene::light(PRIMARY, 0.9) };
-    ui.painter().rect(rect, 8.0, fill, Stroke::new(1.0, scene::light(PRIMARY, 0.65)), StrokeKind::Inside);
-    chat_icon(ui.painter(), pos2(rect.left() + 20.0, rect.center().y + 1.0), 18.0, PRIMARY, Color32::WHITE);
-    ui.painter().galley(pos2(rect.left() + 36.0, rect.center().y - g.size().y / 2.0), g, PRIMARY);
+    let fill = if open { tint(primary(), 0.78) } else if hover { tint(primary(), 0.84) } else { tint(primary(), 0.9) };
+    ui.painter().rect(rect, 8.0, fill, Stroke::new(1.0, tint(primary(), 0.65)), StrokeKind::Inside);
+    chat_icon(ui.painter(), pos2(rect.left() + 20.0, rect.center().y + 1.0), 18.0, primary(), surface());
+    ui.painter().galley(pos2(rect.left() + 36.0, rect.center().y - g.size().y / 2.0), g, primary());
     if unread > 0 {
         let c = pos2(rect.right() - 2.0, rect.top() + 2.0);
         let t = if unread > 9 { "9+".to_string() } else { unread.to_string() };
@@ -3541,40 +3673,66 @@ fn chat_button(ui: &mut egui::Ui, unread: usize, open: bool) -> egui::Response {
     resp.on_hover_text("Send a task to one office, one agent or all offices at once")
 }
 
+/// A round button with a moon (to go dark) or a sun (to go light).
+fn theme_button(ui: &mut egui::Ui, dark: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::click());
+    let p = ui.painter();
+    let fill = if resp.hovered() { tint(muted(), 0.8) } else { tint(muted(), 0.9) };
+    p.rect(rect, 8.0, fill, Stroke::new(1.0, tint(muted(), 0.65)), StrokeKind::Inside);
+    let c = rect.center();
+    if dark {
+        let col = Color32::from_rgb(250, 204, 92);
+        p.circle_filled(c, 5.0, col);
+        for i in 0..8 {
+            let a = i as f32 * std::f32::consts::TAU / 8.0;
+            let d = vec2(a.cos(), a.sin());
+            p.line_segment([c + d * 7.5, c + d * 10.0], Stroke::new(1.8, col));
+        }
+    } else {
+        let col = Color32::from_rgb(70, 62, 110);
+        p.circle_filled(c, 8.0, col);
+        p.circle_filled(c + vec2(4.0, -3.5), 7.0, fill);
+    }
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
 fn soft_btn(t: &str, c: Color32) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(t.to_string()).font(scene::semi(14.0)).color(c))
-        .fill(scene::light(c, 0.9))
-        .stroke(Stroke::new(1.0, scene::light(c, 0.65)))
+    egui::Button::new(RichText::new(t.to_string()).font(scene::semi(14.0)).color(fg(c)))
+        .fill(tint(c, 0.9))
+        .stroke(Stroke::new(1.0, tint(c, 0.65)))
         .corner_radius(8)
         .min_size(vec2(0.0, 34.0))
 }
 
 fn chip(ui: &mut egui::Ui, t: &str, c: Color32) {
-    let g = ui.painter().layout_no_wrap(t.to_string(), scene::semi(12.5), scene::dark(c, 0.85));
+    let g = ui.painter().layout_no_wrap(t.to_string(), scene::semi(12.5), deep(c, 0.85));
     let (rect, _) = ui.allocate_exact_size(g.size() + vec2(20.0, 8.0), Sense::hover());
-    ui.painter().rect_filled(rect, rect.height() / 2.0, scene::light(c, 0.85));
+    ui.painter().rect_filled(rect, rect.height() / 2.0, tint(c, 0.85));
     ui.painter().circle_filled(pos2(rect.left() + 8.0, rect.center().y), 3.0, c);
-    ui.painter().galley(rect.min + vec2(14.0, 4.0), g, c);
+    ui.painter().galley(rect.min + vec2(14.0, 4.0), g, fg(c));
 }
 
 fn skill_chip(ui: &mut egui::Ui, t: &str, c: Color32) -> egui::Response {
     ui.add(
-        egui::Button::new(RichText::new(format!("{t}  ×")).small().color(scene::dark(c, 0.8)))
-            .fill(scene::light(c, 0.86))
-            .stroke(Stroke::new(1.0, scene::light(c, 0.5)))
+        egui::Button::new(RichText::new(format!("{t}  ×")).small().color(deep(c, 0.8)))
+            .fill(tint(c, 0.86))
+            .stroke(Stroke::new(1.0, tint(c, 0.5)))
             .corner_radius(12),
     )
     .on_hover_text("Remove this skill")
 }
 
 fn card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) -> egui::Response {
-    let r = Frame::new().fill(Color32::WHITE).stroke(Stroke::new(1.0, LINE)).corner_radius(10).inner_margin(Margin::same(10)).show(ui, |ui| {
+    let r = Frame::new().fill(surface()).stroke(Stroke::new(1.0, line())).corner_radius(10).inner_margin(Margin::same(10)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         add(ui)
     });
     let resp = ui.interact(r.response.rect, r.response.id.with("click"), Sense::click());
     if resp.hovered() {
-        ui.painter().rect_stroke(r.response.rect, 10.0, Stroke::new(1.5, PRIMARY), StrokeKind::Inside);
+        ui.painter().rect_stroke(r.response.rect, 10.0, Stroke::new(1.5, primary()), StrokeKind::Inside);
     }
     resp
 }
@@ -3583,13 +3741,13 @@ fn bubble(ui: &mut egui::Ui, text: &str, user: bool, maxw: f32) {
     let layout = if user { Layout::right_to_left(Align::TOP) } else { Layout::left_to_right(Align::TOP) };
     ui.with_layout(layout, |ui| {
         Frame::new()
-            .fill(if user { PRIMARY } else { CARD })
-            .stroke(Stroke::new(1.0, if user { PRIMARY } else { LINE }))
+            .fill(if user { primary() } else { card_bg() })
+            .stroke(Stroke::new(1.0, if user { primary() } else { line() }))
             .corner_radius(CornerRadius { nw: 12, ne: 12, sw: if user { 12 } else { 3 }, se: if user { 3 } else { 12 } })
             .inner_margin(Margin::symmetric(12, 8))
             .show(ui, |ui| {
                 ui.set_max_width(maxw);
-                ui.add(egui::Label::new(RichText::new(text).color(if user { Color32::WHITE } else { INK })).wrap());
+                ui.add(egui::Label::new(RichText::new(text).color(if user { Color32::WHITE } else { ink() })).wrap());
             });
     });
     ui.add_space(4.0);
@@ -3600,9 +3758,9 @@ fn swatch(ui: &mut egui::Ui, c: [u8; 3], on: bool) -> bool {
     let p = ui.painter();
     p.circle_filled(rect.center(), 10.0, scene::rgb(c));
     if on {
-        p.circle_stroke(rect.center(), 12.5, Stroke::new(2.0, PRIMARY));
+        p.circle_stroke(rect.center(), 12.5, Stroke::new(2.0, primary()));
     } else if r.hovered() {
-        p.circle_stroke(rect.center(), 12.5, Stroke::new(1.0, MUTED));
+        p.circle_stroke(rect.center(), 12.5, Stroke::new(1.0, muted()));
     }
     r.clicked()
 }
@@ -3624,38 +3782,60 @@ fn setup_style(ctx: &egui::Context) {
     fonts.families.insert(FontFamily::Name("semi".into()), with("inter-sb"));
     fonts.families.insert(FontFamily::Name("bold".into()), with("inter-b"));
     ctx.set_fonts(fonts);
-    ctx.set_theme(Theme::Light);
-    ctx.style_mut_of(Theme::Light, |s| {
-        use egui::TextStyle::*;
-        s.text_styles.insert(Body, FontId::proportional(14.5));
-        s.text_styles.insert(Button, FontId::proportional(14.0));
-        s.text_styles.insert(Small, FontId::proportional(12.5));
-        s.text_styles.insert(Heading, FontId::new(20.0, FontFamily::Name("bold".into())));
-        s.spacing.item_spacing = vec2(8.0, 7.0);
-        s.spacing.button_padding = vec2(12.0, 6.0);
-        s.spacing.interact_size.y = 30.0;
-        let v = &mut s.visuals;
-        v.panel_fill = PANEL;
-        v.window_fill = Color32::WHITE;
-        v.window_stroke = Stroke::new(1.0, LINE);
-        v.extreme_bg_color = Color32::from_rgb(251, 250, 248);
-        v.faint_bg_color = CARD;
-        v.hyperlink_color = PRIMARY;
-        v.override_text_color = Some(INK);
-        v.selection.bg_fill = scene::light(PRIMARY, 0.72);
-        v.selection.stroke = Stroke::new(1.0, PRIMARY);
-        v.window_corner_radius = CornerRadius::same(14);
-        v.menu_corner_radius = CornerRadius::same(10);
-        for w in [&mut v.widgets.noninteractive, &mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
-            w.corner_radius = CornerRadius::same(8);
-        }
-        v.widgets.inactive.bg_fill = Color32::from_rgb(244, 241, 236);
-        v.widgets.inactive.weak_bg_fill = Color32::from_rgb(244, 241, 236);
-        v.widgets.inactive.bg_stroke = Stroke::new(1.0, LINE);
-        v.widgets.hovered.bg_fill = Color32::from_rgb(238, 234, 248);
-        v.widgets.hovered.weak_bg_fill = Color32::from_rgb(238, 234, 248);
-        v.widgets.hovered.bg_stroke = Stroke::new(1.0, scene::light(PRIMARY, 0.3));
-        v.widgets.active.bg_stroke = Stroke::new(1.5, PRIMARY);
-        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, LINE);
-    });
+    ctx.style_mut_of(Theme::Light, |s| themed(s, &LIGHT));
+    ctx.style_mut_of(Theme::Dark, |s| themed(s, &DARK));
+}
+
+/// Fonts, spacing and colors for one theme.
+fn themed(s: &mut egui::Style, p: &Pal) {
+    use egui::TextStyle::*;
+    s.text_styles.insert(Body, FontId::proportional(14.5));
+    s.text_styles.insert(Button, FontId::proportional(14.0));
+    s.text_styles.insert(Small, FontId::proportional(12.5));
+    s.text_styles.insert(Heading, FontId::new(20.0, FontFamily::Name("bold".into())));
+    s.spacing.item_spacing = vec2(8.0, 7.0);
+    s.spacing.button_padding = vec2(12.0, 6.0);
+    s.spacing.interact_size.y = 30.0;
+    let mix = |c: Color32, k: f32| {
+        let f = |v: u8, t: u8| (v as f32 + (t as f32 - v as f32) * k) as u8;
+        Color32::from_rgb(f(c.r(), p.base.r()), f(c.g(), p.base.g()), f(c.b(), p.base.b()))
+    };
+    let v = &mut s.visuals;
+    v.panel_fill = p.panel;
+    v.window_fill = p.surface;
+    v.window_stroke = Stroke::new(1.0, p.line);
+    v.extreme_bg_color = p.field;
+    v.faint_bg_color = p.card;
+    v.hyperlink_color = p.primary;
+    v.override_text_color = Some(p.ink);
+    v.selection.bg_fill = mix(p.primary, 0.72);
+    v.selection.stroke = Stroke::new(1.0, p.primary);
+    v.window_corner_radius = CornerRadius::same(14);
+    v.menu_corner_radius = CornerRadius::same(10);
+    for w in [&mut v.widgets.noninteractive, &mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
+        w.corner_radius = CornerRadius::same(8);
+    }
+    v.widgets.noninteractive.bg_fill = p.panel;
+    v.widgets.noninteractive.weak_bg_fill = p.panel;
+    v.widgets.inactive.bg_fill = p.button;
+    v.widgets.inactive.weak_bg_fill = p.button;
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0, p.line);
+    v.widgets.hovered.bg_fill = p.hover;
+    v.widgets.hovered.weak_bg_fill = p.hover;
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0, mix(p.primary, 0.3));
+    v.widgets.active.bg_fill = p.hover;
+    v.widgets.active.weak_bg_fill = p.hover;
+    v.widgets.active.bg_stroke = Stroke::new(1.5, p.primary);
+    v.widgets.open.bg_fill = p.hover;
+    v.widgets.open.weak_bg_fill = p.hover;
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.line);
+}
+
+/// Light, dark or the system's choice, from the saved setting.
+fn theme_pref(t: &str) -> egui::ThemePreference {
+    match t {
+        "dark" => egui::ThemePreference::Dark,
+        "system" => egui::ThemePreference::System,
+        _ => egui::ThemePreference::Light,
+    }
 }
