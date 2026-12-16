@@ -1532,7 +1532,7 @@ impl App {
                 scene::Packet { from, to, k: ((now - f.t0) / 1.5).clamp(0.0, 1.0) as f32, col: f.col }
             })
             .collect();
-        let pre = scene::Map::fit(rect.shrink(10.0), scene::W, scene::H);
+        let pre = scene::fit(rect);
         let pointer = ui.ctx().pointer_hover_pos();
         let office = self.office.clone();
         let occupied = |s: usize| self.store.agents.iter().any(|a| a.office == office && a.slot == s);

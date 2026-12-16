@@ -9,8 +9,12 @@ use eframe::egui::{
     TextureId, Vec2, pos2, vec2,
 };
 
-pub const W: f32 = 1180.0;
+pub const W: f32 = 1000.0;
 pub const H: f32 = 620.0;
+/// The server room sits above the work area, at negative y, so the office keeps its coordinates.
+pub const TOP: f32 = -160.0;
+/// Door from the work area up into the server room.
+const SR_DOOR: f32 = 400.0;
 const COLS: [f32; 4] = [78.5, 219.5, 360.5, 501.5];
 const ROWS: [f32; 2] = [196.0, 462.0];
 const AISLE: f32 = 335.0;
@@ -49,6 +53,8 @@ const LEAF2: Color32 = Color32::from_rgb(108, 178, 104);
 const POT: Color32 = Color32::from_rgb(204, 116, 80);
 const STEEL: Color32 = Color32::from_rgb(200, 204, 214);
 const SERVER: Color32 = Color32::from_rgb(64, 132, 230);
+/// Windows in the work area's left wall (y ranges).
+const LEFT_WINDOWS: [(f32, f32); 4] = [(96.0, 190.0), (222.0, 300.0), (392.0, 470.0), (500.0, 560.0)];
 
 pub fn seat(i: usize) -> (f32, f32) {
     (COLS[i % 4], ROWS[(i / 4).min(1)])
@@ -223,7 +229,7 @@ impl Place {
             Place::Arcade => (675.0, 366.0),
             Place::Sofa => (712.0, 492.0),
             Place::Beanbag => (955.0, 586.0),
-            Place::Server => (1108.0, 150.0),
+            Place::Server => (470.0, -16.0),
         }
     }
     pub fn seated(self) -> bool {
@@ -256,13 +262,11 @@ pub fn route(slot: usize, place: Place, jitter: f32) -> Vec<(f32, f32)> {
     let (x, y) = seat(slot);
     let (px, py) = place.xy();
     let dy = place.door_y();
-    let mut r = vec![(x, y - 4.0), (x + 70.0, y - 4.0), (x + 70.0, AISLE), (HALL, AISLE), (HALL, dy), (650.0, dy)];
     if place == Place::Server {
-        // below the meeting table, then through the door into the server room
-        r.extend([(664.0, 240.0), (952.0, 240.0), (966.0, 176.0), (1018.0, 176.0)]);
+        // up between the desks and through the door in the work area's top wall
+        return vec![(x, y - 4.0), (x + 70.0, y - 4.0), (x + 70.0, 112.0), (SR_DOOR, 112.0), (SR_DOOR, -14.0), (px + jitter * 0.6, py)];
     }
-    r.push((px + jitter, py));
-    r
+    vec![(x, y - 4.0), (x + 70.0, y - 4.0), (x + 70.0, AISLE), (HALL, AISLE), (HALL, dy), (650.0, dy), (px + jitter, py)]
 }
 
 pub fn route_len(r: &[(f32, f32)]) -> f32 {
@@ -375,7 +379,7 @@ fn sits(ac: &Actor) -> bool {
 /// Draws the whole office. Returns the canvas mapping for hit tests.
 pub fn draw(p: &Painter, rect: Rect, t: f64, actors: &[Actor], packets: &[Packet], drop_slot: Option<usize>, office: &OfficeView) -> Map {
     p.rect_filled(rect, 0.0, BG);
-    let m = Map::fit(rect.shrink(10.0), W, H);
+    let m = fit(rect);
     let at = |pl: Place| actors.iter().any(|ac| ac.place == Some(pl) && ac.away.is_some() && ac.act != Act::Walk);
     let accent = office.accent;
     floors(p, &m, accent, t);
@@ -431,10 +435,15 @@ pub fn draw(p: &Painter, rect: Rect, t: f64, actors: &[Actor], packets: &[Packet
     m
 }
 
+/// The screen mapping for the whole floor, server room included.
+pub fn fit(rect: Rect) -> Map {
+    Map::fit(rect.shrink(10.0), W, H - TOP).shifted(0.0, -TOP)
+}
+
 /// Whether a screen position is inside the server room.
 pub fn in_server(m: &Map, pos: Pos2) -> bool {
     let (x, y) = m.to_virtual(pos);
-    (996.0..1170.0).contains(&x) && (10.0..610.0).contains(&y)
+    (10.0..570.0).contains(&x) && (TOP + 8.0..6.0).contains(&y)
 }
 
 pub fn slot_at(m: &Map, pos: Pos2) -> Option<usize> {
@@ -449,7 +458,8 @@ pub fn slot_at(m: &Map, pos: Pos2) -> Option<usize> {
 
 fn floors(p: &Painter, m: &Map, accent: Color32, t: f64) {
     let k = m.k;
-    p.rect_filled(m.r(14.0, 18.0, 1180.0, 622.0), cr(m, 10.0), Color32::from_black_alpha(30));
+    p.rect_filled(m.r(14.0, 18.0, 1000.0, 622.0), cr(m, 10.0), Color32::from_black_alpha(30));
+    p.rect_filled(m.r(14.0, TOP + 14.0, 578.0, 20.0), cr(m, 10.0), Color32::from_black_alpha(30));
     // work area: oak planks, each a slightly different tone, with grain
     let mut y = 8.0;
     let mut row = 0u32;
@@ -484,8 +494,8 @@ fn floors(p: &Painter, m: &Map, accent: Color32, t: f64) {
     }
     // sunlight through the windows
     let sway = ((t * 0.15).sin() * 4.0) as f32;
-    for (x0, x1) in [(40.0, 150.0), (190.0, 300.0), (340.0, 450.0), (480.0, 540.0)] {
-        let pts = vec![m.p(x0, 10.0), m.p(x1, 10.0), m.p(x1 + 46.0 + sway, 118.0), m.p(x0 + 46.0 + sway, 118.0)];
+    for (y0, y1) in LEFT_WINDOWS {
+        let pts = vec![m.p(10.0, y0), m.p(10.0, y1), m.p(130.0, y1 + 40.0 + sway), m.p(130.0, y0 + 40.0 + sway)];
         p.add(Shape::convex_polygon(pts, Color32::from_rgba_unmultiplied(255, 250, 225, 34), Stroke::NONE));
     }
     // corridor: tiles and a runner
@@ -585,19 +595,24 @@ fn walls(p: &Painter, m: &Map) {
             p.line_segment([c - along * 1.2 * k, c + along * 1.2 * k], Stroke::new(6.5 * k, Color32::from_rgb(196, 202, 214)));
         }
     };
-    p.rect_stroke(m.r(8.0, 8.0, 1172.0, 612.0), cr(m, 4.0), Stroke::new(8.5 * k, WALL), StrokeKind::Middle);
-    p.rect_stroke(m.r(8.0, 8.0, 1172.0, 612.0), cr(m, 4.0), Stroke::new(1.6 * k, WALL_HI), StrokeKind::Middle);
-    for (x0, x1) in [(40.0, 150.0), (190.0, 300.0), (340.0, 450.0), (480.0, 540.0)] {
-        glass(x0, 8.0, x1, 8.0);
+    p.rect_stroke(m.r(8.0, 8.0, 992.0, 612.0), cr(m, 4.0), Stroke::new(8.5 * k, WALL), StrokeKind::Middle);
+    p.rect_stroke(m.r(8.0, 8.0, 992.0, 612.0), cr(m, 4.0), Stroke::new(1.6 * k, WALL_HI), StrokeKind::Middle);
+    for (y0, y1) in LEFT_WINDOWS {
+        glass(8.0, y0, 8.0, y1);
     }
-    // the server room's wall, with a door from the meeting room
-    wall(992.0, 8.0, 992.0, 150.0);
-    wall(992.0, 200.0, 992.0, 612.0);
-    for y in [150.0, 200.0] {
-        p.circle_filled(m.p(992.0, y), 4.0 * k, WALL);
+    for (y0, y1) in [(40.0, 100.0), (130.0, 220.0), (450.0, 520.0), (540.0, 590.0)] {
+        glass(992.0, y0, 992.0, y1);
     }
-    p.line_segment([m.p(992.0, 200.0), m.p(1014.0, 180.0)], Stroke::new(2.5 * k, Color32::from_rgb(150, 156, 172)));
-    p.add(Shape::dashed_line(&[m.p(1014.0, 180.0), m.p(992.0, 150.0)], Stroke::new(0.8 * k, a(WALL, 0.4)), 2.0 * k, 2.0 * k));
+    // the server room above the work area, with a door between them
+    p.rect_stroke(m.r(8.0, TOP + 8.0, 572.0, 8.0), cr(m, 4.0), Stroke::new(8.5 * k, WALL), StrokeKind::Middle);
+    p.rect_stroke(m.r(8.0, TOP + 8.0, 572.0, 8.0), cr(m, 4.0), Stroke::new(1.6 * k, WALL_HI), StrokeKind::Middle);
+    let (d0, d1) = (SR_DOOR - 20.0, SR_DOOR + 20.0);
+    p.line_segment([m.p(d0 + 2.0, 8.0), m.p(d1 - 2.0, 8.0)], Stroke::new(10.0 * k, Color32::from_rgb(214, 218, 226)));
+    for x in [d0, d1] {
+        p.circle_filled(m.p(x, 8.0), 4.0 * k, WALL);
+    }
+    p.line_segment([m.p(d1, 8.0), m.p(d1 - 22.0, -12.0)], Stroke::new(2.5 * k, Color32::from_rgb(150, 156, 172)));
+    p.add(Shape::dashed_line(&[m.p(d1 - 22.0, -12.0), m.p(d0, 6.0)], Stroke::new(0.8 * k, a(WALL, 0.4)), 2.0 * k, 2.0 * k));
     wall(572.0, 8.0, 572.0, 285.0);
     wall(572.0, 385.0, 572.0, 612.0);
     glass(628.0, 8.0, 628.0, 180.0);
@@ -673,7 +688,7 @@ fn labels(p: &Painter, m: &Map) {
         (636.0, 16.0, "Meeting room", PRIMARY),
         (636.0, 258.0, "Recreation", TEAL),
         (636.0, 438.0, "Rest area", CORAL),
-        (1000.0, 16.0, "Server room", SERVER),
+        (16.0, TOP + 16.0, "Server room", SERVER),
     ] {
         let g = p.layout_no_wrap(text.to_string(), f.clone(), INK);
         let size = g.size() + vec2(28.0 * k, 7.0 * k);
@@ -992,23 +1007,24 @@ fn rec_room(p: &Painter, m: &Map, t: f64, ping: bool, arcade: bool, coffee: bool
     }
 }
 
-/// Server racks, a console and the second brain. Racks blink while connected, and data
-/// streams to the console while an agent searches.
+/// Server racks, a console and the second brain, above the work area. Racks blink while
+/// connected, and data streams to the console while an agent searches.
 fn server_room(p: &Painter, m: &Map, t: f64, office: &OfficeView, busy: bool) {
     let k = m.k;
     let t = t as f32;
     let on = office.brain.is_some();
+    let (y0, y1) = (TOP + 8.0, 8.0);
     // raised floor: grey tiles, some perforated for cooling
-    p.rect_filled(m.r(992.0, 8.0, 1172.0, 612.0), 0.0, Color32::from_rgb(208, 212, 222));
+    p.rect_filled(m.r(8.0, y0, 572.0, y1), 0.0, Color32::from_rgb(208, 212, 222));
     let mut i = 0u32;
-    let mut ty = 8.0;
-    while ty < 612.0 {
-        let mut tx = 992.0;
-        while tx < 1172.0 {
-            let r = m.r(tx, ty, (tx + 30.0_f32).min(1172.0), (ty + 30.0_f32).min(612.0));
+    let mut ty = y0;
+    while ty < y1 {
+        let mut tx = 8.0;
+        while tx < 572.0 {
+            let r = m.r(tx, ty, (tx + 30.0_f32).min(572.0), (ty + 30.0_f32).min(y1));
             p.rect_filled(r, 0.0, vary(Color32::from_rgb(210, 214, 224), hash(i + 900), 0.03));
             p.rect_stroke(r, 0.0, Stroke::new(0.8 * k, Color32::from_rgba_unmultiplied(120, 126, 146, 50)), StrokeKind::Inside);
-            if (1050.0..1120.0).contains(&tx) && i % 3 == 0 && ty + 30.0 <= 612.0 {
+            if i % 4 == 1 && ty + 30.0 <= y1 && tx + 30.0 <= 572.0 {
                 for dy in 0..4 {
                     for dx in 0..4 {
                         p.circle_filled(m.p(tx + 7.0 + dx as f32 * 5.5, ty + 7.0 + dy as f32 * 5.5), 0.9 * k, Color32::from_rgba_unmultiplied(90, 96, 116, 90));
@@ -1020,24 +1036,22 @@ fn server_room(p: &Painter, m: &Map, t: f64, office: &OfficeView, busy: bool) {
         }
         ty += 30.0;
     }
-    hgrad(p, m.r(992.0, 8.0, 1002.0, 612.0), Color32::from_black_alpha(26), Color32::TRANSPARENT);
-    vgrad(p, m.r(992.0, 8.0, 1172.0, 18.0), Color32::from_black_alpha(30), Color32::TRANSPARENT);
-    // cool blue light when the brain is connected
+    vgrad(p, m.r(8.0, y0, 572.0, y0 + 10.0), Color32::from_black_alpha(30), Color32::TRANSPARENT);
+    hgrad(p, m.r(8.0, y0, 18.0, y1), Color32::from_black_alpha(24), Color32::TRANSPARENT);
     if on {
-        glow(p, m.p(1108.0, 80.0), 70.0 * k, Color32::from_rgb(150, 120, 255), 0.8 + 0.2 * (t * 1.3).sin());
+        glow(p, m.p(480.0, -70.0), 80.0 * k, Color32::from_rgb(150, 120, 255), 0.8 + 0.2 * (t * 1.3).sin());
     }
-    // racks: left and right rows facing the aisle
-    let rack = |x0: f32, y0: f32, x1: f32, y1: f32, seed: u32, face_right: bool| {
-        let r = m.r(x0, y0, x1, y1);
+    // a rack seen from above, with status lights along the side facing the room
+    let rack = |x0: f32, ry0: f32, x1: f32, ry1: f32, seed: u32, lights_below: bool| {
+        let r = m.r(x0, ry0, x1, ry1);
         shadow(p, r, 3.0 * k, k, 1.0);
         p.rect_filled(r, cr(m, 3.0), Color32::from_rgb(38, 40, 54));
         p.rect_stroke(r, cr(m, 3.0), Stroke::new(1.0 * k, Color32::from_rgb(70, 74, 96)), StrokeKind::Inside);
-        // server units with status lights on the aisle side
-        let fx = if face_right { x1 - 6.0 } else { x0 + 6.0 };
-        let mut y = y0 + 5.0;
+        let fy = if lights_below { ry1 - 6.0 } else { ry0 + 6.0 };
+        let mut x = x0 + 5.0;
         let mut u = 0u32;
-        while y < y1 - 6.0 {
-            p.line_segment([m.p(x0 + 3.0, y + 5.0), m.p(x1 - 3.0, y + 5.0)], Stroke::new(0.7 * k, Color32::from_rgb(58, 62, 80)));
+        while x < x1 - 5.0 {
+            p.line_segment([m.p(x + 5.0, ry0 + 3.0), m.p(x + 5.0, ry1 - 3.0)], Stroke::new(0.7 * k, Color32::from_rgb(58, 62, 80)));
             let h = hash(seed * 31 + u);
             let blink = ((t * (1.5 + h * 3.0) + h * 10.0).sin() > 0.1) as u8 as f32;
             let col = if !on {
@@ -1047,44 +1061,44 @@ fn server_room(p: &Painter, m: &Map, t: f64, office: &OfficeView, busy: bool) {
             } else {
                 a(Color32::from_rgb(90, 230, 150), 0.35 + 0.65 * blink)
             };
-            p.circle_filled(m.p(fx, y + 2.5), 1.4 * k, col);
-            p.circle_filled(m.p(fx + if face_right { -4.0 } else { 4.0 }, y + 2.5), 1.1 * k, a(Color32::from_rgb(90, 170, 255), if on { 0.3 + 0.5 * h } else { 0.15 }));
-            y += 7.0;
+            p.circle_filled(m.p(x + 2.5, fy), 1.4 * k, col);
+            p.circle_filled(m.p(x + 2.5, fy + if lights_below { -4.0 } else { 4.0 }), 1.1 * k, a(Color32::from_rgb(90, 170, 255), if on { 0.3 + 0.5 * h } else { 0.15 }));
+            x += 7.0;
             u += 1;
         }
     };
-    for (j, y) in [262.0, 320.0, 378.0, 436.0, 494.0, 552.0].iter().enumerate() {
-        rack(1004.0, *y, 1046.0, y + 52.0, j as u32, true);
+    // a row along the back wall and a shorter row in front, leaving the door path clear
+    for j in 0..8 {
+        let x = 150.0 + j as f32 * 51.0;
+        rack(x, y0 + 6.0, x + 46.0, y0 + 46.0, j, true);
     }
-    for (j, y) in [200.0, 258.0, 316.0, 374.0, 432.0, 490.0, 548.0].iter().enumerate() {
-        rack(1124.0, *y, 1166.0, y + 52.0, 20 + j as u32, false);
+    for j in 0..5 {
+        let x = 26.0 + j as f32 * 50.0;
+        rack(x, -76.0, x + 45.0, -38.0, 20 + j, false);
     }
-    // cable tray down the aisle
-    p.line_segment([m.p(1084.0, 250.0), m.p(1084.0, 604.0)], Stroke::new(4.0 * k, Color32::from_rgba_unmultiplied(70, 74, 96, 70)));
-    // data flowing to the console while someone searches
+    // cable tray from the racks to the console, with data flowing while someone searches
+    p.line_segment([m.p(40.0, -94.0), m.p(430.0, -94.0)], Stroke::new(4.0 * k, Color32::from_rgba_unmultiplied(70, 74, 96, 70)));
     if busy && on {
-        for n in 0..6 {
-            let f = ((t * 0.7 + n as f32 / 6.0) % 1.0).abs();
-            let y = 600.0 - f * 470.0;
-            p.circle_filled(m.p(1084.0, y), 2.2 * k, a(Color32::from_rgb(190, 160, 255), 1.0 - f * 0.6));
+        for n in 0..7 {
+            let f = ((t * 0.7 + n as f32 / 7.0) % 1.0).abs();
+            p.circle_filled(m.p(40.0 + f * 390.0, -94.0), 2.2 * k, a(Color32::from_rgb(190, 160, 255), 0.4 + f * 0.6));
         }
     }
     // console desk with a monitor and the brain
-    let desk = m.r(1052.0, 64.0, 1164.0, 112.0);
+    let desk = m.r(424.0, -88.0, 552.0, -48.0);
     shadow(p, desk, 4.0 * k, k, 1.0);
     p.rect_filled(desk, cr(m, 4.0), Color32::from_rgb(70, 74, 96));
     p.rect_stroke(desk, cr(m, 4.0), Stroke::new(1.2 * k, Color32::from_rgb(110, 116, 140)), StrokeKind::Inside);
-    let mon = m.r(1060.0, 70.0, 1094.0, 92.0);
+    let mon = m.r(432.0, -83.0, 468.0, -61.0);
     p.rect_filled(mon, cr(m, 2.0), Color32::from_rgb(14, 18, 34));
     if on {
         for l in 0..4 {
-            let w = 8.0 + hash(l + (t * if busy { 4.0 } else { 0.5 }) as u32) * 18.0;
-            p.line_segment([m.p(1063.0, 74.0 + l as f32 * 4.5), m.p(1063.0 + w, 74.0 + l as f32 * 4.5)], Stroke::new(1.2 * k, a(Color32::from_rgb(150, 230, 200), 0.8)));
+            let w = 8.0 + hash(l + (t * if busy { 4.0 } else { 0.5 }) as u32) * 20.0;
+            p.line_segment([m.p(435.0, -79.0 + l as f32 * 4.5), m.p(435.0 + w, -79.0 + l as f32 * 4.5)], Stroke::new(1.2 * k, a(Color32::from_rgb(150, 230, 200), 0.8)));
         }
     }
-    p.rect_filled(m.r(1064.0, 98.0, 1092.0, 106.0), cr(m, 1.5), Color32::from_rgb(52, 56, 74));
-    // the brain: two lobes with folds, glowing and pulsing when connected
-    let c = m.p(1130.0, 86.0);
+    p.rect_filled(m.r(436.0, -57.0, 464.0, -51.0), cr(m, 1.5), Color32::from_rgb(52, 56, 74));
+    let c = m.p(510.0, -70.0);
     let pulse = if busy { 1.0 + 0.06 * (t * 6.0).sin() } else { 1.0 + 0.03 * (t * 1.6).sin() };
     let (lobe, fold) = if on { (Color32::from_rgb(206, 170, 255), Color32::from_rgb(140, 96, 220)) } else { (Color32::from_rgb(150, 150, 166), Color32::from_rgb(110, 110, 126)) };
     if on {
@@ -1094,11 +1108,11 @@ fn server_room(p: &Painter, m: &Map, t: f64, office: &OfficeView, busy: bool) {
     for dx in [-6.5, 6.5] {
         p.add(Shape::convex_polygon(ellipse(c + vec2(dx, 0.0) * k * pulse, 8.5 * k * pulse, 11.0 * k * pulse), lobe, Stroke::new(1.0 * k, fold)));
     }
-    for (x0, y0, x1, y1) in [(-11.0, -4.0, -4.0, -6.0), (-12.0, 3.0, -3.0, 1.0), (4.0, -6.0, 11.0, -3.0), (3.0, 2.0, 12.0, 4.0), (-8.0, 8.0, -2.0, 6.0), (2.0, 6.0, 8.0, 9.0)] {
-        p.line_segment([c + vec2(x0, y0) * k * pulse, c + vec2(x1, y1) * k * pulse], Stroke::new(1.0 * k, fold));
+    for (x0, yy0, x1, yy1) in [(-11.0, -4.0, -4.0, -6.0), (-12.0, 3.0, -3.0, 1.0), (4.0, -6.0, 11.0, -3.0), (3.0, 2.0, 12.0, 4.0), (-8.0, 8.0, -2.0, 6.0), (2.0, 6.0, 8.0, 9.0)] {
+        p.line_segment([c + vec2(x0, yy0) * k * pulse, c + vec2(x1, yy1) * k * pulse], Stroke::new(1.0 * k, fold));
     }
     p.line_segment([c + vec2(0.0, -10.0) * k * pulse, c + vec2(0.0, 10.0) * k * pulse], Stroke::new(1.2 * k, fold));
-    // status of the connection, under the console
+    // status of the connection, on the open floor in front of the racks
     let f = semi((9.5 * k).max(7.5));
     let (text, dot) = match office.brain {
         Some((name, n)) => (format!("{name} · {n} notes"), GREEN),
@@ -1107,9 +1121,8 @@ fn server_room(p: &Painter, m: &Map, t: f64, office: &OfficeView, busy: bool) {
     };
     let g = p.layout_no_wrap(text.clone(), f.clone(), INK);
     let size = g.size() + vec2(28.0 * k, 7.0 * k);
-    let right = m.p(1166.0, 0.0).x;
-    let cx = (m.p(1084.0, 0.0).x).min(right - size.x / 2.0);
-    pill(p, pos2(cx, m.p(0.0, 232.0).y), &text, f, INK, Color32::from_rgba_unmultiplied(255, 255, 255, 240), Some(dot), k);
+    let cx = m.p(330.0, 0.0).x.min(m.p(416.0, 0.0).x - size.x / 2.0);
+    pill(p, pos2(cx, m.p(0.0, -54.0).y), &text, f, INK, Color32::from_rgba_unmultiplied(255, 255, 255, 240), Some(dot), k);
 }
 
 fn rest_area(p: &Painter, m: &Map, accent: Color32, t: f64) {

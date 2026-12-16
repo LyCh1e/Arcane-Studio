@@ -217,7 +217,8 @@ the message history is kept between sessions.
 
 ### 10. Second brain (server room)
 
-The server room is on the right of every office. Click it to connect a **second brain**: a
+The server room sits above the work area in every office. Click it to connect a
+**second brain**: a
 folder of your notes, such as an Obsidian vault, a Logseq graph, or any folder of Markdown
 (`.md`) or text files.
 
