@@ -1297,8 +1297,34 @@ impl App {
         self.dirty = true;
     }
 
+    fn set_msg_collapsed(&mut self, c: bool) {
+        self.store.settings.msg_collapsed = c;
+        self.dirty = true;
+    }
+
     fn message_bar(&mut self, ui: &mut egui::Ui, now: f64) {
         let n = self.store.messages.len();
+        if self.store.settings.msg_collapsed {
+            // folded: a slim strip; click anywhere on it to open the bar
+            let unread = n.saturating_sub(self.msg_seen);
+            let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click());
+            let p = ui.painter();
+            chat_icon(p, pos2(rect.left() + 10.0, rect.center().y + 1.0), 17.0, PRIMARY, Color32::WHITE);
+            let g = p.layout_no_wrap("Messages".into(), scene::semi(14.0), INK);
+            let gw = g.size().x;
+            p.galley(pos2(rect.left() + 26.0, rect.center().y - g.size().y / 2.0), g, INK);
+            let note = if unread > 0 { format!("{unread} new repl{}", if unread == 1 { "y" } else { "ies" }) } else { "Send a task to one office or all of them".into() };
+            p.text(pos2(rect.left() + 38.0 + gw, rect.center().y), Align2::LEFT_CENTER, note, scene::semi(12.5), if unread > 0 { scene::CORAL } else { MUTED });
+            chevron(p, pos2(rect.right() - 12.0, rect.center().y), true, if resp.hovered() { PRIMARY } else { MUTED });
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if resp.on_hover_text("Open the message bar").clicked() {
+                self.set_msg_collapsed(false);
+                self.msg_focus = true;
+            }
+            return;
+        }
         if self.msg_open {
             self.msg_seen = n;
             let mut jump: Option<(String, String)> = None;
@@ -1375,7 +1401,7 @@ impl App {
             self.msg_to = to;
             let unread = n.saturating_sub(self.msg_seen);
             let hist = if self.msg_open { "Hide history".to_string() } else if unread > 0 { format!("History ({unread} new)") } else { "History".to_string() };
-            let right = 250.0;
+            let right = if self.msg_open && n > 0 { 290.0 } else { 196.0 };
             let hint = match &self.msg_to {
                 MsgTo::All => "Send a task to every office".to_string(),
                 MsgTo::Office(_) => format!("Send a task to {}", self.msg_label(&self.msg_to)),
@@ -1400,6 +1426,15 @@ impl App {
                 self.store.messages.clear();
                 self.msg_seen = 0;
                 self.dirty = true;
+            }
+            let (cr, cresp) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
+            if cresp.hovered() {
+                ui.painter().rect_filled(cr, 6.0, scene::light(PRIMARY, 0.88));
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            chevron(ui.painter(), cr.center(), false, if cresp.hovered() { PRIMARY } else { MUTED });
+            if cresp.on_hover_text("Fold the message bar away").clicked() {
+                self.set_msg_collapsed(true);
             }
         });
     }
@@ -1650,9 +1685,13 @@ impl App {
                     self.settings_open = true;
                 }
                 let unread = self.store.messages.len().saturating_sub(self.msg_seen);
-                if chat_button(ui, if self.msg_open { 0 } else { unread }, self.msg_open).clicked() {
-                    self.msg_open = !self.msg_open;
-                    self.msg_focus = self.msg_open;
+                let shown = !self.store.settings.msg_collapsed;
+                if chat_button(ui, if shown && self.msg_open { 0 } else { unread }, shown).clicked() {
+                    self.set_msg_collapsed(shown);
+                    if !shown {
+                        self.msg_open = true;
+                        self.msg_focus = true;
+                    }
                 }
                 let n = self.crew(&self.office).len();
                 if n <= 4 && ui.add(soft_btn("Starter crew", PRIMARY)).on_hover_text("A manager, researcher, writer and editor, wired to work together").clicked() {
@@ -3024,15 +3063,17 @@ impl eframe::App for App {
         egui::Panel::top("top")
             .frame(Frame::new().fill(PANEL).inner_margin(Margin::symmetric(16, 10)).stroke(Stroke::new(1.0, LINE)))
             .show(ui, |ui| self.top_bar(ui, now));
-        egui::Panel::bottom("messages")
-            .frame(Frame::new().fill(PANEL).inner_margin(Margin::symmetric(16, 10)).stroke(Stroke::new(1.0, LINE)))
-            .show(ui, |ui| self.message_bar(ui, now));
         egui::Panel::right("side")
             .default_size(420.0)
             .size_range(340.0..=620.0)
             .resizable(true)
             .frame(Frame::new().fill(PANEL).inner_margin(Margin::same(16)).stroke(Stroke::new(1.0, LINE)))
             .show(ui, |ui| self.side(ui, now));
+        // added after the side panel, so it sits under the office floor only
+        let folded = self.store.settings.msg_collapsed;
+        egui::Panel::bottom("messages")
+            .frame(Frame::new().fill(PANEL).inner_margin(if folded { Margin::symmetric(16, 5) } else { Margin::symmetric(16, 10) }).stroke(Stroke::new(1.0, LINE)))
+            .show(ui, |ui| self.message_bar(ui, now));
         egui::CentralPanel::default().frame(Frame::new().fill(scene::BG)).show(ui, |ui| self.scene_ui(ui, now));
         if self.dialog.is_some() {
             self.dialog_ui(&ctx, now);
@@ -3102,6 +3143,13 @@ fn chat_icon(p: &egui::Painter, c: egui::Pos2, size: f32, col: Color32, fill: Co
     for i in -1..=1 {
         p.circle_filled(body.center() + vec2(i as f32 * w * 0.24, 0.0), size * 0.075, col);
     }
+}
+
+/// A small chevron: pointing up to open something, down to fold it away.
+fn chevron(p: &egui::Painter, c: egui::Pos2, up: bool, col: Color32) {
+    let d = if up { -1.0 } else { 1.0 };
+    let pts = vec![c + vec2(-6.0, -3.0 * d), c + vec2(0.0, 3.0 * d), c + vec2(6.0, -3.0 * d)];
+    p.add(egui::Shape::line(pts, Stroke::new(2.0, col)));
 }
 
 /// The top bar's Messages button: a chat bubble, the word, and a badge for new replies.

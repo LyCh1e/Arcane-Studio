@@ -100,6 +100,8 @@ pub struct Settings {
     pub ollama_url: String,
     /// Folder of the second brain connected in the server room; empty when none.
     pub brain_dir: String,
+    /// The message bar is folded down to a slim strip.
+    pub msg_collapsed: bool,
 }
 
 impl Default for Settings {
@@ -113,6 +115,7 @@ impl Default for Settings {
             models: BTreeMap::new(),
             ollama_url: String::new(),
             brain_dir: String::new(),
+            msg_collapsed: false,
         }
     }
 }
