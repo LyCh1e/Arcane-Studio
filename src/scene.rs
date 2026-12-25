@@ -4,7 +4,7 @@
 //! something in its flipper. It moves with what the agent is doing: it blinks when idle, bobs,
 //! flaps and glances around with sparks circling while working, smiles when done.
 
-use eframe::egui::{Color32, FontFamily, FontId, Painter, Pos2, Rect, vec2};
+use eframe::egui::{Color32, FontFamily, FontId, Painter, Pos2, Rect, Stroke, vec2};
 use std::f32::consts::TAU;
 
 pub const PRIMARY: Color32 = Color32::from_rgb(98, 58, 184);
@@ -219,14 +219,18 @@ pub fn icon(p: &Painter, c: Pos2, r: f32, look: Look, col: Color32, mood: Mood, 
             }
         }
         Mood::Done | Mood::Error => {
-            let b = Grid { p, o: c - vec2(10.0 * s, 12.0 * s), s, pale: false };
-            let (bg, fg) = if mood == Mood::Done { (GREEN, Color32::WHITE) } else { (RED, Color32::WHITE) };
-            let art: [&str; 5] = if mood == Mood::Done { ["KKKKK", "KKKKW", "WKKWK", "KWWKK", "KKKKK"] } else { ["KKKKK", "KKWKK", "KKWKK", "KKKKK", "KKWKK"] };
-            b.art(15.0, 15.0, &art, &|ch| match ch {
-                'K' => Some(bg),
-                'W' => Some(fg),
-                _ => None,
-            });
+            // a smooth badge at the top right, drawn over the pixels
+            let bc = c + vec2(8.5 * s, -8.5 * s);
+            let br = 3.0 * s;
+            let bg = if mood == Mood::Done { GREEN } else { RED };
+            p.circle(bc, br, bg, Stroke::new((0.5 * s).max(1.0), Color32::WHITE));
+            let w = Stroke::new((0.75 * s).max(1.2), Color32::WHITE);
+            if mood == Mood::Done {
+                p.line(vec![bc + vec2(-1.4 * s, 0.1 * s), bc + vec2(-0.4 * s, 1.1 * s), bc + vec2(1.5 * s, -1.0 * s)], w);
+            } else {
+                p.line_segment([bc + vec2(0.0, -1.6 * s), bc + vec2(0.0, 0.5 * s)], w);
+                p.circle_filled(bc + vec2(0.0, 1.5 * s), 0.45 * s, Color32::WHITE);
+            }
         }
         Mood::Idle => {}
     }
