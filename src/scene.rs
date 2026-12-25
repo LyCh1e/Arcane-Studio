@@ -1,11 +1,11 @@
-//! Colors, fonts and the animated agent icons.
+//! Colors, fonts and the animated pixel-art agent icons.
 //!
-//! Each agent is drawn as a small character in its own color, in one of several styles.
-//! The icon moves with what the agent is doing: it breathes and blinks when idle, bobs and
-//! looks around with a spinning ring while working, smiles when done and frowns on errors.
+//! Every agent is a pixel penguin with a scarf in its own colour, and its own hat, eyewear and
+//! something in its flipper. It moves with what the agent is doing: it blinks when idle, bobs,
+//! flaps and glances around with sparks circling while working, smiles when done.
 
-use eframe::egui::{Color32, FontFamily, FontId, Painter, Pos2, Rect, Shape, Stroke, pos2, vec2};
-use std::f32::consts::{PI, TAU};
+use eframe::egui::{Color32, FontFamily, FontId, Painter, Pos2, Rect, vec2};
+use std::f32::consts::TAU;
 
 pub const PRIMARY: Color32 = Color32::from_rgb(98, 58, 184);
 pub const GOLD: Color32 = Color32::from_rgb(214, 168, 52);
@@ -49,8 +49,17 @@ pub fn cat_color(cat: &str) -> Color32 {
     }
 }
 
-/// The icon styles, in the order of `Agent::icon`.
-pub const ICONS: [&str; 5] = ["Orb", "Bot", "Blob", "Cat", "Ghost"];
+pub const HATS: [&str; 11] = ["None", "Top hat", "Cap", "Beanie", "Crown", "Party hat", "Chef hat", "Wizard hat", "Headphones", "Hard hat", "Beret"];
+pub const SPECS: [&str; 6] = ["None", "Round glasses", "Sunglasses", "Monocle", "Visor", "Eye patch"];
+pub const ITEMS: [&str; 9] = ["None", "Coffee", "Pencil", "Book", "Laptop", "Magnifier", "Wrench", "Paintbrush", "Clipboard"];
+
+/// What a penguin wears and holds: indexes into HATS, SPECS and ITEMS.
+#[derive(Clone, Copy, PartialEq, Default)]
+pub struct Look {
+    pub hat: u8,
+    pub specs: u8,
+    pub item: u8,
+}
 
 /// What the icon shows.
 #[derive(Clone, Copy, PartialEq)]
@@ -62,234 +71,293 @@ pub enum Mood {
     Error,
 }
 
-fn ring(c: Pos2, rx: f32, ry: f32, n: usize) -> Vec<Pos2> {
-    (0..n)
-        .map(|i| {
-            let a = i as f32 / n as f32 * TAU;
-            pos2(c.x + rx * a.cos(), c.y + ry * a.sin())
-        })
-        .collect()
+/// The penguin, 16 by 16. B body, W belly and face, E eyes, O beak, F feet, S scarf,
+/// L and R the flippers (drawn separately so they can flap).
+const PENGUIN: [&str; 16] = [
+    "......BBBB......",
+    "....BBBBBBBB....",
+    "...BBBBBBBBBB...",
+    "..BBBWWBBWWBBB..",
+    "..BBWWWWWWWWBB..",
+    "..BBWEWWWWEWBB..",
+    "..BBWWWOOWWWBB..",
+    "..BBBWWOOWWBBB..",
+    ".BSSSSSSSSSSSSB.",
+    "LLBBWWWWWWWSBBRR",
+    "LL.BWWWWWWWSB.RR",
+    "L..BWWWWWWWWB..R",
+    "...BWWWWWWWWB...",
+    "...BBWWWWWWBB...",
+    "....BBBBBBBB....",
+    "...FFF....FFF...",
+];
+
+/// Draws pixels on a grid: `at(x, y)` is the top-left of grid cell (x, y).
+struct Grid<'a> {
+    p: &'a Painter,
+    o: Pos2,
+    s: f32,
+    pale: bool,
 }
 
-fn arc(c: Pos2, r: f32, a0: f32, a1: f32, n: usize) -> Vec<Pos2> {
-    (0..=n)
-        .map(|i| {
-            let a = a0 + (a1 - a0) * i as f32 / n as f32;
-            pos2(c.x + r * a.cos(), c.y + r * a.sin())
-        })
-        .collect()
-}
+impl Grid<'_> {
+    fn px(&self, x: f32, y: f32, c: Color32) {
+        let c = if self.pale { light(c, 0.45) } else { c };
+        // a hair of overlap hides the seams between pixels
+        self.p.rect_filled(Rect::from_min_size(self.o + vec2(x * self.s, y * self.s), vec2(self.s + 0.4, self.s + 0.4)), 0.0, c);
+    }
 
-/// Draws an agent's icon centred on `c` with radius `r`. `seed` keeps agents out of step.
-pub fn icon(p: &Painter, c: Pos2, r: f32, style: u8, col: Color32, mood: Mood, t: f64, seed: f32) {
-    let t = t as f32 + seed * 17.0;
-    let busy = mood == Mood::Busy;
-    let style = style % ICONS.len() as u8;
-    // idle agents breathe, busy ones bob, ghosts float
-    let s = if busy { 1.0 } else { 1.0 + 0.035 * (t * 2.1).sin() };
-    let bob = if busy { -(t * 7.0).sin().abs() * r * 0.09 } else { 0.0 };
-    let float = if style == 4 { (t * 1.7).sin() * r * 0.07 } else { 0.0 };
-    let ground = c.y + r * 1.04;
-    let c = c + vec2(0.0, bob + float);
-    let body = if mood == Mood::Waiting { light(col, 0.35) } else { col };
-    let hi = light(body, 0.4);
-    let shade = dark(body, 0.78);
-    let ink = Color32::from_rgb(30, 28, 44);
-    p.add(Shape::convex_polygon(ring(pos2(c.x, ground), r * 0.6 * s, r * 0.11, 24), Color32::from_black_alpha(30), Stroke::NONE));
-
-    let (eye_y, eye_dx);
-    match style {
-        1 => {
-            // bot: rounded head with a visor, ears and an antenna light
-            let (w, h) = (r * 1.62 * s, r * 1.42 * s);
-            let head = Rect::from_center_size(c, vec2(w, h));
-            for x in [head.left() - r * 0.06, head.right() + r * 0.06] {
-                p.rect_filled(Rect::from_center_size(pos2(x, c.y), vec2(r * 0.18, r * 0.5)), r * 0.06, shade);
-            }
-            let tip = pos2(c.x, head.top() - r * 0.34 + (t * 3.0).sin() * r * 0.04);
-            p.line_segment([pos2(c.x, head.top()), tip], Stroke::new(r * 0.07, shade));
-            let lamp = if busy { light(GOLD, 0.25 + 0.25 * (t * 8.0).sin()) } else { hi };
-            p.circle_filled(tip, r * 0.11, lamp);
-            p.rect_filled(head, r * 0.34, body);
-            p.rect_filled(Rect::from_min_size(head.min + vec2(r * 0.14, r * 0.08), vec2(w * 0.38, h * 0.14)), r * 0.08, hi.gamma_multiply(0.5));
-            let visor = Rect::from_center_size(c + vec2(0.0, -r * 0.04), vec2(w * 0.78, h * 0.4));
-            p.rect_filled(visor, r * 0.18, ink);
-            eye_y = visor.center().y;
-            eye_dx = r * 0.3;
-        }
-        2 => {
-            // blob: a wobbly drop
-            let n = 44;
-            let pts: Vec<Pos2> = (0..n)
-                .map(|i| {
-                    let a = i as f32 / n as f32 * TAU;
-                    let wob = 1.0 + 0.05 * (3.0 * a + t * 2.4).sin() + 0.025 * (5.0 * a - t * 3.1).sin();
-                    let squash = if a.sin() > 0.0 { 0.94 } else { 1.04 };
-                    pos2(c.x + r * s * wob * a.cos() * 1.06, c.y + r * s * wob * a.sin() * squash)
-                })
-                .collect();
-            p.add(Shape::convex_polygon(pts, body, Stroke::NONE));
-            p.circle_filled(c + vec2(-r * 0.4, -r * 0.44), r * 0.16, hi.gamma_multiply(0.7));
-            eye_y = c.y - r * 0.08;
-            eye_dx = r * 0.32;
-        }
-        3 => {
-            // cat: round head, ears that twitch now and then, whiskers
-            let twitch = if (t * 0.7).sin() > 0.96 { 0.16 } else { 0.0 };
-            for side in [-1.0f32, 1.0] {
-                let tilt = if side > 0.0 { twitch } else { 0.0 };
-                let a = c + vec2(side * r * 0.82, -r * 0.3);
-                let b = c + vec2(side * r * 0.16, -r * 0.9);
-                let tip = c + vec2(side * r * (0.84 + tilt), -r * (1.3 - tilt));
-                p.add(Shape::convex_polygon(vec![a, tip, b], body, Stroke::NONE));
-                let k = 0.28;
-                let m = pos2((a.x + b.x + tip.x) / 3.0, (a.y + b.y + tip.y) / 3.0);
-                let inner: Vec<Pos2> = [a, tip, b].iter().map(|q| *q + (m - *q) * k * 1.6).collect();
-                p.add(Shape::convex_polygon(inner, light(CORAL, 0.45), Stroke::NONE));
-            }
-            p.add(Shape::convex_polygon(ring(c, r * s, r * 0.92 * s, 44), body, Stroke::NONE));
-            p.circle_filled(c + vec2(-r * 0.38, -r * 0.4), r * 0.13, hi.gamma_multiply(0.6));
-            for side in [-1.0f32, 1.0] {
-                for k in [-1.0f32, 1.0] {
-                    let a = c + vec2(side * r * 0.46, r * 0.24);
-                    p.line_segment([a, a + vec2(side * r * 0.48, k * r * 0.1)], Stroke::new(r * 0.035, shade));
+    /// Draws a small picture: each character maps to a colour, '.' is empty.
+    fn art(&self, x: f32, y: f32, rows: &[&str], pal: &dyn Fn(char) -> Option<Color32>) {
+        for (j, row) in rows.iter().enumerate() {
+            for (i, ch) in row.chars().enumerate() {
+                if let Some(c) = pal(ch) {
+                    self.px(x + i as f32, y + j as f32, c);
                 }
             }
-            p.add(Shape::convex_polygon(vec![c + vec2(-r * 0.08, r * 0.12), c + vec2(r * 0.08, r * 0.12), c + vec2(0.0, r * 0.21)], light(CORAL, 0.15), Stroke::NONE));
-            eye_y = c.y - r * 0.1;
-            eye_dx = r * 0.34;
-        }
-        4 => {
-            // ghost: a dome with a wavy hem
-            let w = r * 1.84 * s;
-            let top = c + vec2(0.0, -r * 0.1);
-            let bottom = c.y + r * 0.8;
-            p.add(Shape::convex_polygon(arc(top, w / 2.0, PI, TAU, 28), body, Stroke::NONE));
-            p.rect_filled(Rect::from_min_max(pos2(c.x - w / 2.0, top.y - 0.5), pos2(c.x + w / 2.0, bottom)), 0.0, body);
-            let n = 4;
-            for i in 0..n {
-                let x = c.x - w / 2.0 + w * (i as f32 + 0.5) / n as f32;
-                let y = bottom + (t * 4.0 + i as f32 * 1.6).sin() * r * 0.05;
-                p.circle_filled(pos2(x, y), w / n as f32 * 0.5, body);
-            }
-            p.circle_filled(c + vec2(-r * 0.38, -r * 0.5), r * 0.13, hi.gamma_multiply(0.6));
-            eye_y = c.y - r * 0.12;
-            eye_dx = r * 0.3;
-        }
-        _ => {
-            // orb: a shiny ball
-            p.add(Shape::convex_polygon(ring(c, r * s, r * s, 48), body, Stroke::NONE));
-            p.add(Shape::convex_polygon(ring(c + vec2(r * 0.12, r * 0.16), r * 0.8 * s, r * 0.76 * s, 40), shade.gamma_multiply(0.35), Stroke::NONE));
-            p.add(Shape::convex_polygon(ring(c + vec2(-r * 0.38, -r * 0.44), r * 0.22, r * 0.14, 20), hi.gamma_multiply(0.85), Stroke::NONE));
-            eye_y = c.y - r * 0.06;
-            eye_dx = r * 0.32;
         }
     }
+}
 
-    // eyes
-    let look = if busy { (t * 2.6).sin() * r * 0.09 } else { (t * 0.5).sin() * r * 0.04 };
-    let blink = ((t * 0.9 + seed * 3.0) % 4.2) < 0.13;
-    let bot = style == 1;
-    let shut = blink || mood == Mood::Waiting;
-    for side in [-1.0f32, 1.0] {
-        let e = pos2(c.x + side * eye_dx, eye_y);
+const INK: Color32 = Color32::from_rgb(22, 22, 32);
+const BODY: Color32 = Color32::from_rgb(66, 72, 108);
+const BELLY: Color32 = Color32::from_rgb(250, 250, 252);
+const BEAK: Color32 = Color32::from_rgb(246, 156, 40);
+const BLACK: Color32 = Color32::from_rgb(28, 28, 36);
+const GREY: Color32 = Color32::from_rgb(160, 164, 178);
+const WOOD: Color32 = Color32::from_rgb(150, 100, 60);
+
+/// Draws an agent's pixel penguin centred on `c`, about `2r` wide. `seed` keeps agents out of step.
+pub fn icon(p: &Painter, c: Pos2, r: f32, look: Look, col: Color32, mood: Mood, t: f64, seed: f32) {
+    let t = t as f32 + seed * 17.0;
+    let busy = mood == Mood::Busy;
+    let s = r / 7.5;
+    // whole-pixel movement keeps the pixel look: busy penguins hop, idle ones bob now and then
+    let hop = if busy { if (t * 6.0).sin() > 0.3 { -1.0 } else { 0.0 } } else if (t * 0.8).sin() > 0.97 { -1.0 } else { 0.0 };
+    let o = c - vec2(10.0 * s, 12.0 * s) + vec2(0.0, hop * s);
+    let g = Grid { p, o, s, pale: mood == Mood::Waiting };
+    let shadow = Grid { p, o: c - vec2(10.0 * s, 12.0 * s), s, pale: false };
+    for x in 5..15 {
+        shadow.px(x as f32, 20.0, Color32::from_black_alpha(if (5..15).contains(&x) && !(x == 5 || x == 14) { 34 } else { 18 }));
+    }
+    let scarf = col;
+    let flap = if busy && (t * 9.0).sin() > 0.0 { -1.0 } else { 0.0 };
+    // body (penguin cells start at grid column 2, row 4)
+    for (j, row) in PENGUIN.iter().enumerate() {
+        for (i, ch) in row.chars().enumerate() {
+            let (x, y) = (i as f32 + 2.0, j as f32 + 4.0);
+            let cc = match ch {
+                'B' => BODY,
+                'W' | 'E' => BELLY,
+                'O' => BEAK,
+                'F' => BEAK,
+                'S' => scarf,
+                'L' => {
+                    g.px(x, y + flap, BODY);
+                    continue;
+                }
+                'R' => {
+                    g.px(x, y + flap, BODY);
+                    continue;
+                }
+                _ => continue,
+            };
+            g.px(x, y, cc);
+        }
+    }
+    // a little shine on the head
+    g.px(7.0, 5.0, light(BODY, 0.35));
+    g.px(6.0, 6.0, light(BODY, 0.2));
+
+    // eyes: cells (7, 9) and (12, 9)
+    let blink = ((t * 0.9 + seed * 3.0) % 4.2) < 0.15;
+    let glance = if busy { ((t * 1.3).sin() * 1.4).round().clamp(-1.0, 1.0) } else { 0.0 };
+    for ex in [7.0f32, 12.0] {
         match mood {
             Mood::Done => {
-                let col = if bot { Color32::from_rgb(120, 240, 200) } else { ink };
-                p.add(Shape::line(arc(e + vec2(0.0, r * 0.07), r * 0.13, PI * 1.12, PI * 1.88, 8), Stroke::new(r * 0.08, col)));
+                g.px(ex - 1.0, 9.0, INK);
+                g.px(ex, 8.0, INK);
+                g.px(ex + 1.0, 9.0, INK);
             }
             Mood::Error => {
-                let col = if bot { light(RED, 0.3) } else { ink };
-                let d = r * 0.09;
-                p.line_segment([e + vec2(-d, -d), e + vec2(d, d)], Stroke::new(r * 0.07, col));
-                p.line_segment([e + vec2(-d, d), e + vec2(d, -d)], Stroke::new(r * 0.07, col));
+                for (dx, dy) in [(-1.0, -1.0), (1.0, -1.0), (0.0, 0.0), (-1.0, 1.0), (1.0, 1.0)] {
+                    g.px(ex + dx, 9.0 + dy, INK);
+                }
             }
-            _ if bot => {
-                let col = if busy { Color32::from_rgb(120, 240, 200) } else { Color32::from_rgb(150, 210, 255) };
-                let h = if shut { r * 0.04 } else { r * 0.16 };
-                p.rect_filled(Rect::from_center_size(e + vec2(look, 0.0), vec2(r * 0.18, h)), r * 0.05, col);
+            _ if blink || mood == Mood::Waiting => {
+                p.rect_filled(Rect::from_min_size(o + vec2(ex * s, 9.6 * s), vec2(s + 0.4, s * 0.45)), 0.0, if g.pale { light(INK, 0.45) } else { INK });
             }
-            _ if style == 4 => {
-                let h = if shut { r * 0.04 } else { r * 0.19 };
-                p.add(Shape::convex_polygon(ring(e + vec2(look, 0.0), r * 0.1, h, 16), ink, Stroke::NONE));
-            }
-            _ if shut => {
-                p.line_segment([e + vec2(-r * 0.12, 0.0), e + vec2(r * 0.12, 0.0)], Stroke::new(r * 0.07, ink));
-            }
-            _ => {
-                p.circle_filled(e, r * 0.19, Color32::WHITE);
-                p.circle_filled(e + vec2(look, r * 0.02), r * 0.1, ink);
-                p.circle_filled(e + vec2(look - r * 0.03, -r * 0.03), r * 0.03, Color32::WHITE);
-            }
+            _ => g.px(ex + glance, 9.0, INK),
         }
+    }
+    if mood == Mood::Done {
+        g.px(5.0, 10.0, Color32::from_rgb(250, 160, 170));
+        g.px(14.0, 10.0, Color32::from_rgb(250, 160, 170));
     }
 
-    // mouth
-    let m = pos2(c.x, eye_y + r * if bot { 0.44 } else { 0.36 });
-    let mcol = if bot { light(body, 0.55) } else { ink };
-    match mood {
-        Mood::Done => {
-            p.add(Shape::line(arc(m + vec2(0.0, -r * 0.1), r * 0.2, PI * 0.15, PI * 0.85, 10), Stroke::new(r * 0.07, mcol)));
-        }
-        Mood::Error => {
-            p.add(Shape::line(arc(m + vec2(0.0, r * 0.12), r * 0.16, PI * 1.2, PI * 1.8, 8), Stroke::new(r * 0.07, mcol)));
-        }
-        Mood::Busy => {
-            let o = 0.04 + 0.04 * (t * 9.0).sin().abs();
-            p.add(Shape::convex_polygon(ring(m, r * 0.08, r * o, 12), mcol, Stroke::NONE));
-        }
-        _ if style == 3 => {}
-        _ => {
-            p.add(Shape::line(arc(m + vec2(0.0, -r * 0.08), r * 0.12, PI * 0.25, PI * 0.75, 8), Stroke::new(r * 0.06, mcol)));
-        }
-    }
+    eyewear(&g, look.specs, t);
+    hat(&g, look.hat, col, t);
+    item(&g, look.item, col, flap, busy, t);
 
     // around the icon
-    let home = c - vec2(0.0, bob + float);
     match mood {
         Mood::Busy => {
-            let a0 = t * 4.0;
-            let rr = r * 1.34;
-            p.add(Shape::line(arc(home, rr, a0, a0 + 1.9, 18), Stroke::new(r * 0.1, GOLD)));
-            p.add(Shape::line(arc(home, rr, a0 + PI, a0 + PI + 0.7, 8), Stroke::new(r * 0.1, GOLD.gamma_multiply(0.45))));
+            // three sparks circling, snapped to the pixel grid
+            for k in 0..3 {
+                let a = t * 3.0 + k as f32 * TAU / 3.0;
+                let (x, y) = ((10.0 + 12.0 * a.cos()).round(), (12.0 + 11.0 * a.sin()).round());
+                let base = Grid { p, o: c - vec2(10.0 * s, 12.0 * s), s, pale: false };
+                base.px(x, y, if k == 0 { GOLD } else { light(GOLD, 0.3 + 0.2 * k as f32) });
+            }
         }
         Mood::Waiting => {
-            for i in 0..3 {
-                let k = ((t * 2.0 - i as f32 * 0.35).sin() * 0.5 + 0.5).powi(2);
-                p.circle_filled(home + vec2(r * (0.7 + i as f32 * 0.26), -r * (1.15 + k * 0.12)), r * 0.08, AMBER.gamma_multiply(0.5 + 0.5 * k));
+            for k in 0..3 {
+                let on = ((t * 2.5) as i32).rem_euclid(4) > k;
+                if on {
+                    Grid { p, o, s, pale: false }.px(15.0 + k as f32 * 2.0, 2.0, AMBER);
+                }
             }
         }
         Mood::Done | Mood::Error => {
-            let b = home + vec2(r * 0.88, r * 0.74);
-            p.circle_filled(b, r * 0.32, if mood == Mood::Done { GREEN } else { RED });
-            p.circle_stroke(b, r * 0.32, Stroke::new(r * 0.06, Color32::WHITE));
-            if mood == Mood::Done {
-                p.add(Shape::line(vec![b + vec2(-r * 0.13, 0.0), b + vec2(-r * 0.03, r * 0.1), b + vec2(r * 0.14, -r * 0.1)], Stroke::new(r * 0.07, Color32::WHITE)));
-            } else {
-                p.line_segment([b + vec2(0.0, -r * 0.15), b + vec2(0.0, r * 0.04)], Stroke::new(r * 0.08, Color32::WHITE));
-                p.circle_filled(b + vec2(0.0, r * 0.14), r * 0.045, Color32::WHITE);
-            }
+            let b = Grid { p, o: c - vec2(10.0 * s, 12.0 * s), s, pale: false };
+            let (bg, fg) = if mood == Mood::Done { (GREEN, Color32::WHITE) } else { (RED, Color32::WHITE) };
+            let art: [&str; 5] = if mood == Mood::Done { ["KKKKK", "KKKKW", "WKKWK", "KWWKK", "KKKKK"] } else { ["KKKKK", "KKWKK", "KKWKK", "KKKKK", "KKWKK"] };
+            b.art(15.0, 15.0, &art, &|ch| match ch {
+                'K' => Some(bg),
+                'W' => Some(fg),
+                _ => None,
+            });
         }
         Mood::Idle => {}
     }
 }
 
-/// A small crown for managers, its base centred on `c`.
-pub fn crown(p: &Painter, c: Pos2, r: f32) {
-    let (w, h) = (r * 0.9, r * 0.42);
-    let y = c.y;
-    let pts = [
-        pos2(c.x - w / 2.0, y),
-        pos2(c.x - w / 2.0, y - h * 0.75),
-        pos2(c.x - w / 4.0, y - h * 0.3),
-        pos2(c.x, y - h),
-        pos2(c.x + w / 4.0, y - h * 0.3),
-        pos2(c.x + w / 2.0, y - h * 0.75),
-        pos2(c.x + w / 2.0, y),
-    ];
-    let mid = pos2(c.x, y);
-    p.add(Shape::convex_polygon(vec![pts[0], pts[1], pts[2], mid], GOLD, Stroke::NONE));
-    p.add(Shape::convex_polygon(vec![mid, pts[2], pts[3], pts[4]], GOLD, Stroke::NONE));
-    p.add(Shape::convex_polygon(vec![mid, pts[4], pts[5], pts[6]], GOLD, Stroke::NONE));
-    p.add(Shape::line(pts.to_vec(), Stroke::new(r * 0.05, dark(GOLD, 0.7))));
+fn hat(g: &Grid, kind: u8, col: Color32, t: f32) {
+    let dark = dark(col, 0.7);
+    let pal = |ch: char| -> Option<Color32> {
+        Some(match ch {
+            'K' => BLACK,
+            'R' => Color32::from_rgb(200, 50, 60),
+            'C' => col,
+            'D' => dark,
+            'W' => BELLY,
+            'g' => Color32::from_rgb(150, 152, 168),
+            'G' => GOLD,
+            'H' => dark_gold(),
+            'U' => Color32::from_rgb(70, 120, 230),
+            'Y' => Color32::from_rgb(250, 204, 40),
+            'O' => Color32::from_rgb(220, 140, 20),
+            'P' => Color32::from_rgb(96, 64, 176),
+            'S' => if (t * 3.0).sin() > 0.0 { Color32::from_rgb(255, 236, 120) } else { Color32::from_rgb(250, 204, 40) },
+            _ => return None,
+        })
+    };
+    match kind {
+        1 => g.art(5.0, 0.0, &["..KKKKKK..", "..KKKKKK..", "..KKKKKK..", "..RRRRRR..", "KKKKKKKKKK"], &pal),
+        2 => g.art(6.0, 2.0, &["..CCCC.....", ".CCWCCC....", "CCCCCCCCCDD"], &pal),
+        3 => g.art(6.0, 2.0, &["...WW...", "..CCCC..", ".CCCCCC.", "DDDDDDDD"], &pal),
+        4 => g.art(7.0, 1.0, &["G.GG.G", "GGGGGG", "GRGGUG", "HHHHHH"], &pal),
+        5 => g.art(7.0, 0.0, &["..W..", "..C..", ".CYC.", ".YCY.", "CYCYC"], &pal),
+        6 => g.art(6.0, 0.0, &[".gWWWWg.", "gWWWWWWg", "gWWWWWWg", ".gWWWWg.", ".gggggg."], &pal),
+        7 => g.art(5.0, 0.0, &["....PP....", "...PPS....", "...PPPP...", "..PPSPPP..", "PPPPPPPPPP"], &pal),
+        8 => g.art(4.0, 3.0, &["...KKKKKK...", "..K......K..", ".K........K.", "CC........CC", "CC........CC", "CC........CC"], &pal),
+        9 => g.art(5.0, 1.0, &["...YYYY...", "..YYWYYY..", ".YYYYYYYY.", "OOOOOOOOOO"], &pal),
+        10 => g.art(6.0, 2.0, &["....D...", "..CCCCC.", "CCCCCCCC"], &pal),
+        _ => {}
+    }
+}
+
+fn dark_gold() -> Color32 {
+    dark(GOLD, 0.75)
+}
+
+fn eyewear(g: &Grid, kind: u8, t: f32) {
+    let frame = Color32::from_rgb(70, 52, 40);
+    let ring = |cx: f32, c: Color32| {
+        for (dx, dy) in [(-1.0, -1.0), (0.0, -1.0), (1.0, -1.0), (-1.0, 0.0), (1.0, 0.0), (-1.0, 1.0), (0.0, 1.0), (1.0, 1.0)] {
+            g.px(cx + dx, 9.0 + dy, c);
+        }
+    };
+    match kind {
+        1 => {
+            ring(7.0, frame);
+            ring(12.0, frame);
+            g.px(9.0, 9.0, frame);
+            g.px(10.0, 9.0, frame);
+        }
+        2 => {
+            for x in [5.0, 6.0, 7.0, 8.0, 11.0, 12.0, 13.0, 14.0] {
+                g.px(x, 9.0, BLACK);
+                g.px(x, 10.0, BLACK);
+            }
+            for x in 4..16 {
+                if !(9..11).contains(&x) {
+                    continue;
+                }
+                g.px(x as f32, 9.0, BLACK);
+            }
+            g.px(6.0, 9.0, Color32::from_rgb(120, 130, 160));
+            g.px(12.0, 9.0, Color32::from_rgb(120, 130, 160));
+        }
+        3 => {
+            ring(12.0, GOLD);
+            g.px(13.0, 11.0, GOLD);
+            g.px(14.0, 12.0, GOLD);
+        }
+        4 => {
+            let glow = if (t * 2.0).sin() > 0.6 { Color32::from_rgb(140, 240, 255) } else { Color32::from_rgb(60, 200, 230) };
+            for x in 4..16 {
+                g.px(x as f32, 9.0, Color32::from_rgb(40, 150, 190));
+                g.px(x as f32, 10.0, Color32::from_rgb(30, 110, 150));
+            }
+            g.px(6.0 + ((t * 4.0) as i32).rem_euclid(8) as f32, 9.0, glow);
+        }
+        5 => {
+            for x in 4..16 {
+                g.px(x as f32, if x < 10 { 8.0 } else { 7.0 }, BLACK);
+            }
+            for (x, y) in [(6.0, 9.0), (7.0, 9.0), (8.0, 9.0), (6.0, 10.0), (7.0, 10.0), (8.0, 10.0)] {
+                g.px(x, y, BLACK);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn item(g: &Grid, kind: u8, col: Color32, flap: f32, busy: bool, t: f32) {
+    // held up by the right flipper, so it moves with it
+    let y = flap;
+    let wiggle = if busy && (t * 8.0).sin() > 0.0 { -1.0 } else { 0.0 };
+    let steam = (t * 3.0).sin() > 0.0;
+    let pal = |ch: char| -> Option<Color32> {
+        Some(match ch {
+            'K' => BLACK,
+            'R' => Color32::from_rgb(214, 70, 70),
+            'C' => col,
+            'W' => BELLY,
+            'g' => GREY,
+            'd' => Color32::from_rgb(110, 114, 128),
+            'Y' => Color32::from_rgb(250, 204, 40),
+            'P' => Color32::from_rgb(244, 140, 170),
+            'U' => Color32::from_rgb(60, 110, 200),
+            'T' => if busy && (t * 6.0).sin() > 0.0 { Color32::from_rgb(160, 250, 220) } else { Color32::from_rgb(90, 200, 230) },
+            'L' => Color32::from_rgb(190, 230, 250),
+            'H' => WOOD,
+            's' => Color32::from_rgb(200, 200, 210),
+            _ => return None,
+        })
+    };
+    match kind {
+        1 => {
+            g.art(17.0, 10.0 + y, &[if steam { ".s.s" } else { "s.s." }, "RRR.", "RRRR", "RRR."], &pal);
+        }
+        2 => g.art(17.0, 9.0 + y + wiggle, &["...P", "..Y.", ".Y..", "K..."], &pal),
+        3 => g.art(17.0, 11.0 + y, &["UUUU", "UUUW", "UUUW", "UUUU"], &pal),
+        4 => g.art(17.0, 10.0 + y, &["KKKK.", "KTTK.", "KTTK.", "KKKK.", "ggggg"], &pal),
+        5 => g.art(17.0, 9.0 + y + wiggle, &[".KK.", "KLLK", "KLLK", ".KK.", "H..."], &pal),
+        6 => g.art(17.0, 10.0 + y + wiggle, &["g.g", "ggg", ".g.", ".g.", ".d."], &pal),
+        7 => g.art(17.0, 9.0 + y + wiggle, &["...C", "..s.", ".H..", "H..."], &pal),
+        8 => g.art(17.0, 10.0 + y, &[".gg.", "HWWH", "HKWH", "HWKH", "HHHH"], &pal),
+        _ => {}
+    }
 }

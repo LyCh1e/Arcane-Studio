@@ -31,8 +31,10 @@ pub struct Agent {
     pub handoff: Option<String>,
     /// Agents this one's finished work flows to (the arrows on the canvas).
     pub handoffs: Vec<String>,
-    /// Icon style, an index into scene::ICONS.
-    pub icon: u8,
+    /// The penguin's hat, eyewear and held item: indexes into scene::HATS, SPECS and ITEMS.
+    pub hat: u8,
+    pub specs: u8,
+    pub item: u8,
     /// Where the node sits on the canvas; None places it by slot.
     pub pos: Option<[f32; 2]>,
     pub web: bool,
@@ -81,7 +83,9 @@ impl Default for Agent {
             slot: 0,
             handoff: None,
             handoffs: vec![],
-            icon: 0,
+            hat: 0,
+            specs: 0,
+            item: 0,
             pos: None,
             web: false,
             skills: vec![],
@@ -246,6 +250,8 @@ pub struct Store {
     pub settings: Settings,
     /// The message bar's history: what you sent and what came back.
     pub messages: Vec<Post>,
+    /// Save format: 2 once agents are penguins with hats, eyewear and items.
+    pub version: u32,
 }
 
 /// One line in the message bar.
@@ -736,17 +742,34 @@ pub fn load() -> Store {
 
 /// Brings older saves up to date.
 fn migrate(st: &mut Store) {
-    // saves from before the canvas: one hand-off each and no icon styles yet
-    let old = st.agents.iter().any(|a| a.handoff.is_some()) || st.agents.iter().all(|a| a.icon == 0 && a.pos.is_none());
-    for (i, a) in st.agents.iter_mut().enumerate() {
+    for a in st.agents.iter_mut() {
         if let Some(h) = a.handoff.take() {
             if !a.handoffs.contains(&h) {
                 a.handoffs.push(h);
             }
         }
-        if old {
-            a.icon = (i % 5) as u8;
+    }
+    if st.version < 2 {
+        // dress everyone for their role
+        for a in st.agents.iter_mut() {
+            (a.hat, a.specs, a.item) = outfit(&a.kind);
         }
+        st.version = 2;
+    }
+}
+
+/// The hat, eyewear and item a role starts with.
+pub fn outfit(kind: &str) -> (u8, u8, u8) {
+    match kind {
+        "manager" => (4, 0, 1),
+        "researcher" => (0, 1, 5),
+        "writer" => (3, 0, 2),
+        "editor" => (0, 3, 3),
+        "analyst" => (1, 2, 8),
+        "planner" => (9, 0, 6),
+        "designer" => (10, 0, 7),
+        "coder" => (8, 0, 4),
+        _ => (2, 0, 1),
     }
 }
 
@@ -1113,13 +1136,14 @@ fn parse_skill_md(text: &str) -> (Option<String>, Option<String>, String) {
 mod tests {
     #[test]
     fn reads_old_hand_offs() {
-        let json = r#"{"agents":[{"id":"a","name":"Ada","handoff":"b"},{"id":"b","name":"Milo"}]}"#;
+        let json = r#"{"agents":[{"id":"a","name":"Ada","kind":"researcher","handoff":"b"},{"id":"b","name":"Milo"}]}"#;
         let mut st: super::Store = serde_json::from_str(json).unwrap();
         super::migrate(&mut st);
         assert_eq!(st.agents[0].handoffs, vec!["b".to_string()]);
         assert!(st.agents[0].handoff.is_none());
-        // a mix of icons, and the old field isn't written back
-        assert_ne!(st.agents[0].icon, st.agents[1].icon);
+        // dressed for their role, and the old field isn't written back
+        assert_eq!(st.version, 2);
+        assert_eq!((st.agents[0].hat, st.agents[0].specs, st.agents[0].item), super::outfit("researcher"));
         let out = serde_json::to_string(&st).unwrap();
         assert!(!out.contains("\"handoff\""));
         assert!(out.contains("\"handoffs\":[\"b\"]"));

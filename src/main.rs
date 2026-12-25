@@ -168,6 +168,7 @@ struct From {
     assign: bool,
 }
 
+#[derive(Clone)]
 struct Start {
     task: String,
     from: Option<From>,
@@ -203,6 +204,8 @@ struct Rt {
     hello: f64,
     /// Post the result to the message bar.
     msg: bool,
+    /// What this run was started with, so pausing the office can pick it up again.
+    start: Option<Start>,
 }
 
 impl Default for Rt {
@@ -223,12 +226,21 @@ impl Default for Rt {
             pending: None,
             hello: 0.0,
             msg: false,
+            start: None,
         }
     }
 }
 
 /// Size of an agent's node on the canvas, at 100% zoom.
 const NODE: Vec2 = vec2(236.0, 76.0);
+
+/// What an office's toggle button shows.
+#[derive(Clone, Copy, PartialEq)]
+enum Toggle {
+    Start,
+    Pause,
+    Continue,
+}
 
 /// Node and room positions on the canvas.
 struct Places {
@@ -259,6 +271,7 @@ enum CAct {
     Cut(String, String),
     Link(String, String),
     Skill(String, String),
+    Toggle(String, Toggle),
 }
 
 struct Flight {
@@ -329,6 +342,8 @@ struct App {
     brain_rx: Option<Receiver<(String, Result<data::Brain, String>)>>,
     brain_note: String,
     server_open: bool,
+    /// Paused offices, with the work held until they continue: (agent id, what to start).
+    paused: HashMap<String, Vec<(String, Start)>>,
     pan: Vec2,
     zoom: f32,
     drag: Option<CDrag>,
@@ -438,6 +453,7 @@ impl App {
             brain_rx: None,
             brain_note: String::new(),
             server_open: false,
+            paused: HashMap::new(),
             pan: Vec2::ZERO,
             zoom: 1.0,
             drag: None,
@@ -708,7 +724,6 @@ impl App {
             hair: (n % 5) as u8,
             hair_c: data::HAIRC[n % data::HAIRC.len()],
             visor: n % 3 == 1,
-            icon: (n % scene::ICONS.len()) as u8,
             office: self.office.clone(),
             slot: self.free_slot(&self.office, None).unwrap_or(0),
             web: k.web,
@@ -718,6 +733,7 @@ impl App {
             effort: self.store.settings.effort.clone(),
             ..Default::default()
         };
+        (a.hat, a.specs, a.item) = data::outfit(k.key);
         // start new hires on a provider that works: Claude's API if set up, else the first ready one
         if !self.ready("anthropic") {
             if let Some(p) = data::PROVIDERS.iter().find(|p| self.ready(p.key)) {
@@ -964,6 +980,13 @@ impl App {
 
     fn start(&mut self, ctx: &egui::Context, now: f64, id: &str, mut s: Start) {
         let Some(a) = self.agent(id).cloned() else { return };
+        // a paused office holds new work until it continues (chats still go through)
+        if !s.chat {
+            if let Some(held) = self.paused.get_mut(&a.office) {
+                held.push((id.to_string(), s));
+                return;
+            }
+        }
         if !s.chat {
             let ask = self.office_ref(&a.office).map(|o| o.folder.trim().is_empty() && !o.folder_asked).unwrap_or(false);
             if ask {
@@ -1041,8 +1064,10 @@ impl App {
                 x.started = data::now_secs();
             }
         }
+        let again = (!s.chat).then(|| s.clone());
         let rt = self.rt.entry(id.to_string()).or_default();
         *rt = Rt {
+            start: again,
             phase: if s.chat { Phase::Thinking } else { Phase::Reading },
             t0: now,
             run,
@@ -1054,6 +1079,79 @@ impl App {
             msg: s.msg,
             ..Default::default()
         };
+    }
+
+    /// What an office's toggle button does now.
+    fn office_toggle(&self, office: &str) -> Toggle {
+        if self.paused.contains_key(office) {
+            return Toggle::Continue;
+        }
+        let ids: Vec<&str> = self.crew(office).iter().map(|a| a.id.as_str()).collect();
+        let working = ids.iter().any(|id| self.rt.get(*id).map(|r| (r.busy && !r.chat) || r.pending.is_some()).unwrap_or(false))
+            || self.flights.iter().any(|f| ids.contains(&f.to_id.as_str()));
+        if working { Toggle::Pause } else { Toggle::Start }
+    }
+
+    /// Starts an office: its manager plans the project, or, with no manager, each agent that has
+    /// a task and isn't waiting on a hand-off starts; the arrows carry the work on from there.
+    fn start_office(&mut self, ctx: &egui::Context, office: &str, now: f64) -> Result<(), String> {
+        let crew: Vec<Agent> = self.crew(office).into_iter().cloned().collect();
+        if let Some(m) = crew.iter().find(|a| Self::is_manager(a)) {
+            let project = self.office_ref(office).map(|o| o.project.trim().is_empty()).unwrap_or(true);
+            if project && m.task.trim().is_empty() {
+                return Err(format!("Write what {} is working on (the Project, in the panel on the right) first.", self.office_name(office)));
+            }
+            self.start(ctx, now, &m.id, Start { task: m.task.clone(), from: None, depth: 0, chat: false, msg: false });
+            return Ok(());
+        }
+        let reach: Vec<Agent> = self.reach(office).into_iter().cloned().collect();
+        let first: Vec<&Agent> = crew.iter().filter(|a| !a.task.trim().is_empty() && !reach.iter().any(|o| o.handoffs.contains(&a.id))).collect();
+        if first.is_empty() {
+            return Err("Give an agent in this room a task first.".into());
+        }
+        for a in first {
+            self.start(ctx, now, &a.id, Start { task: a.task.clone(), from: None, depth: 0, chat: false, msg: false });
+        }
+        Ok(())
+    }
+
+    /// Pauses an office: running tasks stop and are kept, and anything queued waits.
+    fn pause_office(&mut self, office: &str) {
+        let mut held = vec![];
+        for id in self.crew(office).iter().map(|a| a.id.clone()).collect::<Vec<_>>() {
+            let Some(rt) = self.rt.get_mut(&id) else { continue };
+            if rt.busy && !rt.chat {
+                rt.cancel.store(true, Ordering::Relaxed);
+                if let Some(s) = rt.start.take() {
+                    held.push((id.clone(), s));
+                }
+                rt.busy = false;
+                rt.run = 0;
+                rt.phase = Phase::Idle;
+                rt.text.clear();
+            }
+            if let Some(s) = rt.pending.take() {
+                held.push((id.clone(), s));
+            }
+        }
+        self.paused.insert(office.to_string(), held);
+    }
+
+    /// Continues a paused office where it left off.
+    fn resume_office(&mut self, ctx: &egui::Context, office: &str, now: f64) {
+        let Some(held) = self.paused.remove(office) else { return };
+        for (id, s) in held {
+            if self.rt.get(&id).map(|r| r.busy).unwrap_or(false) {
+                self.rt.entry(id).or_default().pending = Some(s);
+            } else {
+                self.start(ctx, now, &id, s);
+            }
+        }
+    }
+
+    /// True while this agent's work is held by a paused office.
+    fn held(&self, id: &str) -> bool {
+        self.agent(id).and_then(|a| self.paused.get(&a.office)).map(|h| h.iter().any(|(i, _)| i == id)).unwrap_or(false)
     }
 
     fn stop(&mut self, id: &str, _now: f64) {
@@ -1599,7 +1697,9 @@ impl App {
             let frame = if crew.is_empty() {
                 egui::Rect::from_min_size(origin, vec2(NODE.x * 2.0 + 108.0, 170.0))
             } else {
-                egui::Rect::from_min_max(r.min - vec2(24.0, 60.0), r.max + vec2(24.0, 24.0))
+                let f = egui::Rect::from_min_max(r.min - vec2(24.0, 60.0), r.max + vec2(24.0, 24.0));
+                // room for the name and the buttons in the header
+                egui::Rect::from_min_max(f.min, pos2(f.max.x.max(f.min.x + 420.0), f.max.y))
             };
             y = y.max(frame.bottom() + 60.0);
             frames.push((o.id.clone(), frame));
@@ -1615,6 +1715,9 @@ impl App {
     /// How far along the agent's current run is, and the mood its icon shows.
     fn progress(&self, id: &str, now: f64) -> (f32, scene::Mood) {
         use scene::Mood;
+        if self.held(id) {
+            return (0.0, Mood::Waiting);
+        }
         let Some(r) = self.rt.get(id) else { return (0.0, Mood::Idle) };
         let el = (now - r.t0).max(0.0) as f32;
         if r.busy {
@@ -1648,7 +1751,7 @@ impl App {
         let (label, _) = self.status(&a.id);
         let what = if chat {
             a.chat.iter().rev().find(|m| m.user).map(|m| m.text.clone()).unwrap_or_default()
-        } else if busy || r.map(|r| r.pending.is_some() || r.finished).unwrap_or(false) {
+        } else if busy || self.held(&a.id) || r.map(|r| r.pending.is_some() || r.finished).unwrap_or(false) {
             // a manager with no task of its own plans the office project
             if Self::is_manager(a) && a.task.trim().is_empty() { self.office_ref(&a.office).map(|o| o.project.clone()).unwrap_or_default() } else { a.task.clone() }
         } else {
@@ -1732,10 +1835,9 @@ impl App {
                 if a == egui::Rect::NOTHING || b == egui::Rect::NOTHING {
                     continue;
                 }
-                let (pa, pb) = edge_points(a, b);
-                let (pa, pb) = (to_s(pa), to_s(pb));
+                let pts: Vec<Pos2> = room_route(a, b).into_iter().map(to_s).collect();
                 let col = if dark { Color32::from_rgb(140, 130, 190) } else { Color32::from_rgb(150, 140, 200) };
-                p.extend(Shape::dashed_line(&[pa, pb], Stroke::new(2.5 * z, col), 10.0 * z, 7.0 * z));
+                p.extend(Shape::dashed_line(&rounded(&pts, 10.0 * z), Stroke::new(2.5 * z, col), 10.0 * z, 7.0 * z));
             }
         }
 
@@ -1760,10 +1862,50 @@ impl App {
             let n = self.crew(id).len();
             p.text(hr.left_center() + vec2(32.0 * z, 0.0), Align2::LEFT_CENTER, name, scene::bold(16.0 * z), ink());
             let w = ui.painter().layout_no_wrap(name.clone(), scene::bold(16.0 * z), ink()).size().x;
-            let sub = if working > 0 { format!("{working} of {n} working") } else { format!("{n} agent{}", if n == 1 { "" } else { "s" }) };
+            let sub = if self.paused.contains_key(id) {
+                "Paused".to_string()
+            } else if working > 0 {
+                format!("{working} of {n} working")
+            } else {
+                format!("{n} agent{}", if n == 1 { "" } else { "s" })
+            };
             p.text(hr.left_center() + vec2(42.0 * z + w, 1.0), Align2::LEFT_CENTER, sub, FontId::proportional(12.5 * z), muted());
             // the header drags the whole room; click makes it the current office
-            let hresp = ui.interact(hr.shrink2(vec2(40.0 * z, 0.0)).translate(vec2(-26.0 * z, 0.0)), Id::unique(("room", id)), Sense::click_and_drag());
+            // start / pause / continue
+            let tog = self.office_toggle(id);
+            let pill = egui::Rect::from_min_size(pos2(hr.right() - 62.0 * z - 96.0 * z, hr.center().y - 13.0 * z), vec2(96.0 * z, 26.0 * z));
+            let tresp = ui.interact(pill, Id::unique(("toggle", id)), Sense::click());
+            let (label, fill, fgc) = match tog {
+                Toggle::Start => ("Start", primary(), Color32::WHITE),
+                Toggle::Continue => ("Continue", primary(), Color32::WHITE),
+                Toggle::Pause => ("Pause", AMBER.gamma_multiply(if dark { 0.35 } else { 0.18 }), fg(AMBER)),
+            };
+            let fill = if tresp.hovered() { if tog == Toggle::Pause { AMBER.gamma_multiply(0.4) } else { deep(fill, 0.85) } } else { fill };
+            p.rect_filled(pill, 13.0 * z, fill);
+            let gx = pill.left() + 16.0 * z;
+            let cy = pill.center().y;
+            if tog == Toggle::Pause {
+                for dx in [-3.5, 2.0] {
+                    p.rect_filled(egui::Rect::from_min_size(pos2(gx + dx * z, cy - 5.5 * z), vec2(3.0 * z, 11.0 * z)), 1.0, fgc);
+                }
+            } else {
+                p.add(Shape::convex_polygon(vec![pos2(gx - 4.0 * z, cy - 6.0 * z), pos2(gx + 6.0 * z, cy), pos2(gx - 4.0 * z, cy + 6.0 * z)], fgc, Stroke::NONE));
+            }
+            p.text(pos2(gx + 12.0 * z, cy), Align2::LEFT_CENTER, label, scene::semi(13.0 * z), fgc);
+            if tresp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if tresp
+                .on_hover_text(match tog {
+                    Toggle::Start => "Start this room: its manager plans the project, or each agent with a task starts",
+                    Toggle::Pause => "Pause this room: running tasks stop and pick up again when you continue",
+                    Toggle::Continue => "Continue where this room left off",
+                })
+                .clicked()
+            {
+                actions.push(CAct::Toggle(id.clone(), tog));
+            }
+            let hresp = ui.interact(egui::Rect::from_min_max(hr.min + vec2(14.0 * z, 0.0), pos2(pill.left() - 6.0 * z, hr.bottom())), Id::unique(("room", id)), Sense::click_and_drag());
             if hresp.hovered() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
             }
@@ -1794,32 +1936,30 @@ impl App {
         let agents: Vec<Agent> = self.store.agents.clone();
         let places = pl.nodes.clone();
         let pos_of = |id: &str| places.get(id).copied();
-        let bez = |a: Pos2, b: Pos2| {
-            let (pa, pb) = (to_s(a), to_s(b));
-            // forward arrows curve gently; arrows back to the left make a tight loop instead of a wide one
-            let d = if pb.x >= pa.x { ((pb.x - pa.x) * 0.5).max(50.0 * z) } else { (60.0 * z + (pb.y - pa.y).abs() * 0.15).min(140.0 * z) };
-            [pa, pa + vec2(d, 0.0), pb - vec2(d, 0.0), pb]
-        };
         let out_port = |n: Pos2| n + vec2(NODE.x, NODE.y / 2.0);
         let in_port = |n: Pos2| n + vec2(0.0, NODE.y / 2.0);
+        // a path of right-angle turns from one node's out dot to another node's in dot (or a point)
+        let path = |from: Pos2, to: Pos2, to_rect: egui::Rect| -> Vec<Pos2> {
+            let pts = route(out_port(from), to, egui::Rect::from_min_size(from, NODE), to_rect);
+            rounded(&pts.into_iter().map(to_s).collect::<Vec<_>>(), 9.0 * z)
+        };
+        let node_path = |a: Pos2, b: Pos2| path(a, in_port(b), egui::Rect::from_min_size(b, NODE));
         let mut hovered_edge: Option<(String, String, Pos2)> = None;
         for a in &agents {
             let Some(pa) = pos_of(&a.id) else { continue };
             for h in &a.handoffs {
                 let Some(pb) = pos_of(h) else { continue };
-                let pts = bez(out_port(pa), in_port(pb));
-                let curve = egui::epaint::CubicBezierShape::from_points_stroke(pts, false, Color32::TRANSPARENT, Stroke::NONE);
-                let samples: Vec<Pos2> = (0..=24).map(|i| curve.sample(i as f32 / 24.0)).collect();
-                let near = pointer.map(|q| samples.iter().any(|s| s.distance(q) < 7.0)).unwrap_or(false) && self.drag.is_none();
+                let pts = node_path(pa, pb);
+                let near = pointer.map(|q| near_path(&pts, q, 6.0)).unwrap_or(false) && self.drag.is_none();
                 let busy = self.rt.get(&a.id).map(|r| r.busy).unwrap_or(false);
                 let col = if near { RED } else if busy { GOLD } else if dark { Color32::from_rgb(130, 120, 170) } else { Color32::from_rgb(160, 150, 200) };
-                p.add(egui::epaint::CubicBezierShape::from_points_stroke(pts, false, Color32::TRANSPARENT, Stroke::new(2.2 * z.max(0.7), col)));
+                p.add(Shape::line(pts.clone(), Stroke::new(2.2 * z.max(0.7), col)));
                 // arrowhead
-                let tip = pts[3];
+                let tip = *pts.last().unwrap();
                 let back = tip - vec2(9.0 * z, 0.0);
                 p.add(Shape::convex_polygon(vec![tip, back + vec2(0.0, -5.0 * z), back + vec2(0.0, 5.0 * z)], col, Stroke::NONE));
                 if near {
-                    hovered_edge = Some((a.id.clone(), h.clone(), curve.sample(0.5)));
+                    hovered_edge = Some((a.id.clone(), h.clone(), along(&pts, 0.5)));
                 }
             }
         }
@@ -1839,15 +1979,14 @@ impl App {
                 continue;
             }
             let (Some(pa), Some(pb)) = (pos_of(&f.from_id), pos_of(&f.to_id)) else { continue };
-            let pts = bez(out_port(pa), in_port(pb));
-            let curve = egui::epaint::CubicBezierShape::from_points_stroke(pts, false, Color32::TRANSPARENT, Stroke::NONE);
+            let pts = node_path(pa, pb);
             let k = ((now - f.t0) / 1.5).clamp(0.0, 1.0) as f32;
             let k = k * k * (3.0 - 2.0 * k);
             if f.payload.assign {
                 // a manager's plan has no arrow: show its path faintly
-                p.add(egui::epaint::CubicBezierShape::from_points_stroke(pts, false, Color32::TRANSPARENT, Stroke::new(1.5, f.col.gamma_multiply(0.35))));
+                p.add(Shape::line(pts.clone(), Stroke::new(1.5, f.col.gamma_multiply(0.35))));
             }
-            let c = curve.sample(k);
+            let c = along(&pts, k);
             p.circle_filled(c, 9.0 * z, f.col.gamma_multiply(0.25));
             p.circle_filled(c, 5.5 * z, f.col);
         }
@@ -1882,14 +2021,11 @@ impl App {
             };
             p.rect_stroke(sr, 14.0 * z, border, StrokeKind::Inside);
             // icon
-            let ic = sr.left_top() + vec2(36.0 * z, NODE.y * z / 2.0 - 4.0 * z);
+            let ic = sr.left_top() + vec2(36.0 * z, NODE.y * z / 2.0 + 4.0 * z);
             let seed = a.id.bytes().fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32)) as f32 / u32::MAX as f32;
-            scene::icon(&p, ic, 18.0 * z, a.icon, scene::rgb(a.shirt), mood, now, seed);
-            if manager {
-                scene::crown(&p, ic - vec2(0.0, 24.0 * z), 18.0 * z);
-            }
+            scene::icon(&p, ic, 20.0 * z, look(a), scene::rgb(a.shirt), mood, now, seed);
             // text
-            let tx = sr.left() + 68.0 * z;
+            let tx = sr.left() + 76.0 * z;
             let tw = sr.right() - tx - 14.0 * z;
             let font = scene::semi(14.5 * z);
             p.text(pos2(tx, sr.top() + 12.0 * z), Align2::LEFT_TOP, &a.name, font.clone(), ink());
@@ -1987,8 +2123,9 @@ impl App {
         match self.drag.clone() {
             Some(CDrag::Wire(from)) => {
                 if let (Some(pa), Some(q)) = (pos_of(&from), latest) {
-                    let pts = bez(out_port(pa), from_s(q));
-                    p.add(egui::epaint::CubicBezierShape::from_points_stroke(pts, false, Color32::TRANSPARENT, Stroke::new(2.2, primary())));
+                    let end = from_s(q);
+                    let pts = path(pa, end, egui::Rect::from_center_size(end, Vec2::ZERO));
+                    p.add(Shape::line(pts, Stroke::new(2.2, primary())));
                     p.circle_filled(q, 4.0, primary());
                 }
                 if released {
@@ -2003,8 +2140,8 @@ impl App {
             Some(CDrag::RoomWire(from)) => {
                 let fr = frame_of(&from);
                 if let Some(q) = latest {
-                    let a = to_s(edge_points(fr, egui::Rect::from_center_size(from_s(q), Vec2::ZERO)).0);
-                    p.extend(Shape::dashed_line(&[a, q], Stroke::new(2.5, primary()), 10.0, 7.0));
+                    let pts: Vec<Pos2> = room_route(fr, egui::Rect::from_center_size(from_s(q), Vec2::ZERO)).into_iter().map(to_s).collect();
+                    p.extend(Shape::dashed_line(&rounded(&pts, 10.0 * z), Stroke::new(2.5, primary()), 10.0, 7.0));
                     if let Some(h) = frame_hover.as_ref().filter(|h| **h != from) {
                         let r = frame_of(h);
                         p.rect_stroke(egui::Rect::from_min_max(to_s(r.min), to_s(r.max)), 16.0 * z, Stroke::new(2.5, GOLD), StrokeKind::Inside);
@@ -2037,6 +2174,21 @@ impl App {
                     self.select(if same { None } else { Some(id) });
                 }
                 CAct::Office(id) => self.office = id,
+                CAct::Toggle(id, tog) => {
+                    let ctx = ui.ctx().clone();
+                    match tog {
+                        Toggle::Start => {
+                            if let Err(e) = self.start_office(&ctx, &id, now) {
+                                self.canvas_note = Some((e, now));
+                            }
+                        }
+                        Toggle::Pause => {
+                            self.pause_office(&id);
+                            self.canvas_note = Some((format!("Paused {}. Press Continue to pick up where it left off.", self.office_name(&id)), now));
+                        }
+                        Toggle::Continue => self.resume_office(&ctx, &id, now),
+                    }
+                }
                 CAct::Hire(id) => {
                     self.office = id;
                     self.open_dialog(None, "researcher", None);
@@ -2206,6 +2358,9 @@ impl App {
     // ---------- status ----------
 
     fn status(&self, id: &str) -> (String, Color32) {
+        if self.held(id) {
+            return ("Paused".into(), AMBER);
+        }
         match self.rt.get(id) {
             Some(r) if r.busy => (
                 match r.phase {
@@ -3538,29 +3693,35 @@ impl App {
                             }
                             d.draft.role = new.role.into();
                             d.draft.web = new.web;
+                            // a penguin still in its old role's outfit changes into the new one
+                            if (d.draft.hat, d.draft.specs, d.draft.item) == data::outfit(old.key) {
+                                (d.draft.hat, d.draft.specs, d.draft.item) = data::outfit(new.key);
+                            }
                             d.draft.kind = kind;
                         }
                         ui.label("Instructions");
                         ui.add(TextEdit::multiline(&mut d.draft.ins).desired_rows(3).desired_width(300.0));
-                        ui.label("Icon");
-                        ui.horizontal(|ui| {
-                            for (i, name) in scene::ICONS.iter().enumerate() {
-                                let (r, resp) = ui.allocate_exact_size(vec2(52.0, 52.0), Sense::click());
-                                let on = d.draft.icon as usize == i;
-                                ui.painter().rect_filled(r, 10.0, if on { tint(primary(), 0.16) } else if resp.hovered() { panel() } else { Color32::TRANSPARENT });
-                                if on {
-                                    ui.painter().rect_stroke(r, 10.0, Stroke::new(1.5, primary()), StrokeKind::Inside);
+                        // the penguin's outfit
+                        let pick = |ui: &mut egui::Ui, label: &str, salt: &str, names: &[&str], v: &mut u8| {
+                            ui.horizontal(|ui| {
+                                ui.add_sized(vec2(64.0, 20.0), egui::Label::new(label));
+                                if ui.small_button("‹").clicked() {
+                                    *v = ((*v as usize + names.len() - 1) % names.len()) as u8;
                                 }
-                                let mut x = d.draft.clone();
-                                x.icon = i as u8;
-                                x.kind = String::new();
-                                agent_icon(ui.painter(), r.shrink(9.0), &x, scene::Mood::Idle, now);
-                                if resp.on_hover_text(*name).clicked() {
-                                    d.draft.icon = i as u8;
+                                egui::ComboBox::from_id_salt(salt).width(150.0).selected_text(names[*v as usize % names.len()]).show_ui(ui, |ui| {
+                                    for (i, n) in names.iter().enumerate() {
+                                        ui.selectable_value(v, i as u8, *n);
+                                    }
+                                });
+                                if ui.small_button("›").clicked() {
+                                    *v = ((*v as usize + 1) % names.len()) as u8;
                                 }
-                            }
-                        });
-                        ui.label("Color");
+                            });
+                        };
+                        pick(ui, "Hat", "hat", &scene::HATS, &mut d.draft.hat);
+                        pick(ui, "Eyewear", "specs", &scene::SPECS, &mut d.draft.specs);
+                        pick(ui, "Holding", "item", &scene::ITEMS, &mut d.draft.item);
+                        ui.label("Scarf colour");
                         ui.horizontal_wrapped(|ui| {
                             for c in data::SHIRTS {
                                 if swatch(ui, c, d.draft.shirt == c) {
@@ -4017,6 +4178,94 @@ impl eframe::App for App {
 
 // ---------- helpers ----------
 
+/// A path of right-angle turns from an out dot `a` (on the right of `ra`) to an in dot `b`
+/// (on the left of `rb`). Going forward it turns halfway across; going back to the left it
+/// leaves to the right, runs between or below the nodes, and comes in from the left.
+fn route(a: Pos2, b: Pos2, ra: egui::Rect, rb: egui::Rect) -> Vec<Pos2> {
+    let stub = 18.0;
+    if b.x >= a.x + stub * 2.0 {
+        if (a.y - b.y).abs() < 0.5 {
+            return vec![a, b];
+        }
+        let xm = (a.x + b.x) / 2.0;
+        return vec![a, pos2(xm, a.y), pos2(xm, b.y), b];
+    }
+    let ym = if rb.top() > ra.bottom() + 8.0 {
+        (ra.bottom() + rb.top()) / 2.0
+    } else if rb.bottom() < ra.top() - 8.0 {
+        (rb.bottom() + ra.top()) / 2.0
+    } else {
+        ra.bottom().max(rb.bottom()) + 18.0
+    };
+    let (x1, x2) = (a.x + stub, b.x - stub);
+    vec![a, pos2(x1, a.y), pos2(x1, ym), pos2(x2, ym), pos2(x2, b.y), b]
+}
+
+/// A right-angle path between two room frames, from facing edge to facing edge.
+fn room_route(a: egui::Rect, b: egui::Rect) -> Vec<Pos2> {
+    let (pa, pb) = edge_points(a, b);
+    if (pa.x - pb.x).abs() < 0.5 || (pa.y - pb.y).abs() < 0.5 {
+        return vec![pa, pb];
+    }
+    // leaving through a top or bottom edge: down, across, down; through a side: across, down, across
+    if pa.y == a.bottom() || pa.y == a.top() {
+        let ym = (pa.y + pb.y) / 2.0;
+        vec![pa, pos2(pa.x, ym), pos2(pb.x, ym), pb]
+    } else {
+        let xm = (pa.x + pb.x) / 2.0;
+        vec![pa, pos2(xm, pa.y), pos2(xm, pb.y), pb]
+    }
+}
+
+/// Rounds the corners of a path of straight segments.
+fn rounded(pts: &[Pos2], radius: f32) -> Vec<Pos2> {
+    if pts.len() < 3 {
+        return pts.to_vec();
+    }
+    let mut out = vec![pts[0]];
+    for w in pts.windows(3) {
+        let (a, c, b) = (w[0], w[1], w[2]);
+        let r = radius.min(a.distance(c) / 2.0).min(b.distance(c) / 2.0);
+        if r < 0.5 {
+            out.push(c);
+            continue;
+        }
+        let q1 = c + (a - c).normalized() * r;
+        let q2 = c + (b - c).normalized() * r;
+        for i in 0..=6 {
+            let t = i as f32 / 6.0;
+            let u = 1.0 - t;
+            out.push(pos2(u * u * q1.x + 2.0 * u * t * c.x + t * t * q2.x, u * u * q1.y + 2.0 * u * t * c.y + t * t * q2.y));
+        }
+    }
+    out.push(*pts.last().unwrap());
+    out
+}
+
+/// The point a fraction `k` of the way along a path.
+fn along(pts: &[Pos2], k: f32) -> Pos2 {
+    let total: f32 = pts.windows(2).map(|w| w[0].distance(w[1])).sum();
+    let mut left = total * k.clamp(0.0, 1.0);
+    for w in pts.windows(2) {
+        let d = w[0].distance(w[1]);
+        if left <= d && d > 0.0 {
+            return w[0] + (w[1] - w[0]) * (left / d);
+        }
+        left -= d;
+    }
+    *pts.last().unwrap_or(&Pos2::ZERO)
+}
+
+/// Whether `q` is within `d` of the path.
+fn near_path(pts: &[Pos2], q: Pos2, d: f32) -> bool {
+    pts.windows(2).any(|w| {
+        let (a, b) = (w[0], w[1]);
+        let ab = b - a;
+        let t = if ab.length_sq() > 0.0 { ((q - a).dot(ab) / ab.length_sq()).clamp(0.0, 1.0) } else { 0.0 };
+        (a + ab * t).distance(q) < d
+    })
+}
+
 /// Where a link between two room frames meets each frame: the facing edges.
 fn edge_points(a: egui::Rect, b: egui::Rect) -> (Pos2, Pos2) {
     let mid = |lo1: f32, hi1: f32, lo2: f32, hi2: f32, c1: f32, c2: f32| {
@@ -4032,15 +4281,16 @@ fn edge_points(a: egui::Rect, b: egui::Rect) -> (Pos2, Pos2) {
     }
 }
 
-/// Draws an agent's animated icon to fill `rect`, with a crown for managers.
+fn look(a: &Agent) -> scene::Look {
+    scene::Look { hat: a.hat, specs: a.specs, item: a.item }
+}
+
+/// Draws an agent's animated pixel penguin to fill `rect`.
 fn agent_icon(p: &egui::Painter, rect: egui::Rect, a: &Agent, mood: scene::Mood, now: f64) {
-    let r = rect.width().min(rect.height()) * 0.31;
-    let c = rect.center() + vec2(0.0, r * 0.12);
+    let r = rect.width().min(rect.height()) * 0.33;
+    let c = rect.center() + vec2(-r * 0.2, r * 0.2);
     let seed = a.id.bytes().fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32)) as f32 / u32::MAX as f32;
-    scene::icon(p, c, r, a.icon, scene::rgb(a.shirt), mood, now, seed);
-    if a.kind == "manager" {
-        scene::crown(p, c - vec2(0.0, r * 1.32), r);
-    }
+    scene::icon(p, c, r, look(a), scene::rgb(a.shirt), mood, now, seed);
 }
 
 fn heading(ui: &mut egui::Ui, t: &str) {

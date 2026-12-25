@@ -10,7 +10,8 @@ Agents can run on Claude, GPT, Gemini, Grok or a local Ollama model.
 
 - **Results in the format you need.** Word, PDF, Excel, CSV, web pages, Markdown or a code
   file in any of 50+ languages, picked per agent or per task.
-- **A flow-diagram canvas.** Each agent is a small card: an animated icon, what it's doing, and
+- **A flow-diagram canvas.** Each agent is a small card: an animated pixel penguin in its own
+  hat, eyewear and scarf, holding something for the job, plus what it's doing and
   a progress bar. Drag from one agent to another to pass work along, and from one room to
   another to connect them. Rooms (offices) are frames around their agents.
 - **Message every office at once.** The message bar at the bottom sends a task to one office,
@@ -147,8 +148,12 @@ Click **+ Hire agent**, a **Quick hire** role, or the **+** in a room's header. 
 
 - **Name, Role and Instructions.** Picking a role fills in sensible instructions and skills;
   edit them freely.
-- **Icon and colour.** Five animated styles (Orb, Bot, Blob, Cat, Ghost) in any of eight
-  colours. The preview plays through the moods the icon shows on the canvas.
+- **Penguin.** Every agent is a pixel-art penguin. Pick its **Hat** (top hat, cap, beanie,
+  crown, party hat, chef hat, wizard hat, headphones, hard hat or beret), **Eyewear** (round
+  glasses, sunglasses, monocle, visor or eye patch), what it's **Holding** (coffee, pencil, book,
+  laptop, magnifier, wrench, paintbrush or clipboard) and its **Scarf colour**. Each role starts
+  with its own outfit, such as a crown for managers and a magnifier for researchers. The preview
+  plays through the moods the penguin shows on the canvas.
 - **Skills.** Drag skills from the library into the **Loadout** (up to 8), or double-click
   one. You can also drag a skill onto an agent's card on the canvas later.
 - **Provider and Model.** Where this agent's model runs. Each agent can use a different one,
@@ -168,7 +173,8 @@ Select an agent by clicking its card on the canvas or in the Team tab.
 - **Task tab.** Write a task and press **Start work**. The agent's card shows it reading the
   brief, thinking and writing, and its progress bar fills as it goes. The result appears below,
   with **Copy**.
-- **Hand-offs.** Drag from the dot on the right of an agent's card to another agent. The arrow
+- **Hand-offs.** Drag from the dot on the right of an agent's card to another agent. Arrows run
+  in straight lines with right-angle turns, from the right of one card into the left of the next. The arrow
   means: when this one finishes, its work goes to that one, who starts on it automatically. A
   dot travels along the arrow when it does. One agent can feed several others, and work from
   several teammates that arrives together is read together. Hover an arrow and click **×** to
@@ -179,21 +185,33 @@ Select an agent by clicking its card on the canvas or in the Team tab.
 
 The card's status line and icon show what the agent is doing:
 
-| Icon | Means |
+| Penguin | Means |
 | --- | --- |
-| Breathing, blinking now and then | Idle, ready for a task |
-| Bobbing, with a spinning gold ring | Working: Reading, Thinking, Planning, Writing or Ingesting |
-| Pale, with dots above | Up next: waiting for the current task to finish |
-| Smiling, with a green check | Done |
-| Frowning, with a red mark | **Needs attention**: something went wrong; the reason is in the result box |
+| Standing, blinking now and then | Idle, ready for a task |
+| Hopping and flapping, glancing around, gold sparks circling | Working: Reading, Thinking, Planning, Writing or Ingesting |
+| Pale, with dots above | Up next (waiting for the current task to finish), or **Paused** |
+| Happy eyes and blush, green check | Done |
+| X eyes, red mark | **Needs attention**: something went wrong; the reason is in the result box |
+
+#### Start, pause and continue a room
+
+Each room's header has a button that runs the whole room:
+
+- **Start** begins the room's work. If the room has a manager, the manager plans the project and
+  hands out the parts. If not, every agent with a task that isn't waiting on an arrow starts,
+  and the arrows carry the work on from there.
+- **Pause** appears while anything in the room is working or queued. Running tasks stop, and
+  work that arrives while paused waits. The penguins go pale and their cards say Paused.
+- **Continue** picks up where the room left off: paused tasks start again from the top, and
+  waiting work goes through. Chats with an agent still work while its room is paused.
 
 ### 7. Managers
 
 A manager turns the office project into work for the team.
 
 1. Hire a **Manager** and write the office **Project**.
-2. Leave the manager's task empty and press **Plan and delegate**, or **Kick off with
-   [name]** in the office card.
+2. Press **Start** in the room's header (or **Kick off with [name]** in the office card, or
+   **Plan and delegate** with the manager's task left empty).
 3. The manager plans, then sends each teammate their part. Each
    teammate's task is filled in from the plan, and they start.
 
