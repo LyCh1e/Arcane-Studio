@@ -1,21 +1,21 @@
 # Agent Studio
 
-A desktop app for building teams of AI agents and watching them work in a 2D startup office.
+A desktop app for building teams of AI agents, wiring them together like a flow diagram, and
+watching the work move from one to the next.
 Agents can run on Claude, GPT, Gemini, Grok or a local Ollama model.
 
-![HQ office with a team at work](docs/screenshot-hq.png)
+![Two connected rooms of agents on the canvas, one at work](docs/screenshot-hq.png)
 
 ## What it does
 
 - **Results in the format you need.** Word, PDF, Excel, CSV, web pages, Markdown or a code
   file in any of 50+ languages, picked per agent or per task.
-- **A small office for your agents.** Each office is an open floor plan with a work area of 8
-  desks, a meeting area, a recreation area (arcade, ping pong, coffee bar), a rest area (sofa,
-  bookshelf, beanbags) and a server room. Agents walk between them as they work and take breaks when
-  they're idle.
+- **A flow-diagram canvas.** Each agent is a small card: an animated icon, what it's doing, and
+  a progress bar. Drag from one agent to another to pass work along, and from one room to
+  another to connect them. Rooms (offices) are frames around their agents.
 - **Message every office at once.** The message bar at the bottom sends a task to one office,
   one agent or all offices. Managers plan and hand out the work, and replies come back in the bar.
-- **A second brain in the server room.** Connect your notes (an Obsidian vault or any folder of
+- **A second brain.** Connect your notes (an Obsidian vault or any folder of
   Markdown files). Agents look up the notes that match their task and say which ones they used.
 - **Agents with roles, skills and their own model.** Hire researchers, writers, editors,
   coders, designers and more. Give each instructions, skills from your own library, and a
@@ -40,7 +40,7 @@ Windows may show a SmartScreen warning because the file isn't signed. Click **Mo
 
 ### 2. Connect a provider
 
-Until a provider is set up, the app runs in **demo mode**: agents move around and reply with
+Until a provider is set up, the app runs in **demo mode**: agents go through their steps and reply with
 canned text marked "demo", so you can try everything without a key. You can connect a provider
 with an API key, or with a subscription you already have (see below).
 
@@ -120,6 +120,16 @@ In the Skills tab you can **View** a skill, see which agents use it, and **Remov
 
 ### 4. Set up your office
 
+The big area on the left is the **canvas**. Each office (room) is a frame with its name at the
+top, and every agent in it is a card showing its icon, what it's doing and a progress bar.
+
+- **Move things.** Drag a card to move an agent; drag a room's name to move the whole room.
+  Agents you haven't moved line up left to right in the order work flows between them.
+- **Pan and zoom.** Drag the empty background to pan, and scroll to zoom. **Fit** (bottom
+  right) brings every room back into view and keeps them there as they grow.
+- **Select.** Click a card to open that agent in the panel on the right; click a room's name to
+  make it the current office.
+
 The panel on the right opens on the **Team** tab with the office card at the top.
 
 1. Click the office name to rename it.
@@ -133,13 +143,14 @@ Settings also has **Appearance**: Light, Dark, or Same as system. Your choice is
 
 ### 5. Hire agents
 
-Click **+ Hire agent**, a **Quick hire** role, or an empty desk. In the hire dialog:
+Click **+ Hire agent**, a **Quick hire** role, or the **+** in a room's header. In the hire dialog:
 
 - **Name, Role and Instructions.** Picking a role fills in sensible instructions and skills;
   edit them freely.
-- **Look.** Top, skin, hair and glasses, previewed at the desk.
+- **Icon and colour.** Five animated styles (Orb, Bot, Blob, Cat, Ghost) in any of eight
+  colours. The preview plays through the moods the icon shows on the canvas.
 - **Skills.** Drag skills from the library into the **Loadout** (up to 8), or double-click
-  one. You can also drag a skill onto an agent's desk later.
+  one. You can also drag a skill onto an agent's card on the canvas later.
 - **Provider and Model.** Where this agent's model runs. Each agent can use a different one,
   for example a Claude manager with a local Ollama writer.
 - **Effort** (Claude only). Higher effort thinks longer and costs more. Medium suits most work.
@@ -152,19 +163,29 @@ an **Undo** button appears in the top bar for a few seconds.
 
 ### 6. Give work
 
-Select an agent by clicking its desk or its card in the Team tab.
+Select an agent by clicking its card on the canvas or in the Team tab.
 
-- **Task tab.** Write a task and press **Start work**. You'll see the agent read the brief,
-  walk to where it works (library, whiteboard or meeting room), think and write. The result
-  appears below, with **Copy**.
-- **Hand-offs.** "When done, pass the result to" sends the finished work to a teammate, who
-  starts on it automatically. A paper plane flies between their desks.
+- **Task tab.** Write a task and press **Start work**. The agent's card shows it reading the
+  brief, thinking and writing, and its progress bar fills as it goes. The result appears below,
+  with **Copy**.
+- **Hand-offs.** Drag from the dot on the right of an agent's card to another agent. The arrow
+  means: when this one finishes, its work goes to that one, who starts on it automatically. A
+  dot travels along the arrow when it does. One agent can feed several others, and work from
+  several teammates that arrives together is read together. Hover an arrow and click **×** to
+  remove it. "When done, pass the result to" in the Task tab does the same from a list.
 - **Chat tab.** Talk to the agent about its work. Chats don't produce output files.
 - **Message bar.** To give work to many agents at once, use the bar at the bottom of the window
   (see [Message every office](#9-message-every-office)).
 
-The status chip shows what the agent is doing, such as Reading, Thinking, Writing, On a break
-or Done. **Needs attention** means something went wrong; the reason is in the result box.
+The card's status line and icon show what the agent is doing:
+
+| Icon | Means |
+| --- | --- |
+| Breathing, blinking now and then | Idle, ready for a task |
+| Bobbing, with a spinning gold ring | Working: Reading, Thinking, Planning, Writing or Ingesting |
+| Pale, with dots above | Up next: waiting for the current task to finish |
+| Smiling, with a green check | Done |
+| Frowning, with a red mark | **Needs attention**: something went wrong; the reason is in the result box |
 
 ### 7. Managers
 
@@ -173,12 +194,12 @@ A manager turns the office project into work for the team.
 1. Hire a **Manager** and write the office **Project**.
 2. Leave the manager's task empty and press **Plan and delegate**, or **Kick off with
    [name]** in the office card.
-3. The manager plans in the meeting room, then sends each teammate their part. Each
+3. The manager plans, then sends each teammate their part. Each
    teammate's task is filled in from the plan, and they start.
 
-If the project needs a role nobody on the team covers, the manager **hires** someone into a free
-desk (at most 3 per plan). The new hire walks in from the meeting room, says hello, and gets
-their assignment. New hires use the manager's provider and model. Untick **Can hire teammates**
+If the project needs a role nobody on the team covers, the manager **hires** someone into the
+room (at most 3 per plan, and up to 8 agents a room). The new hire's card appears with "Just
+joined", and they get their assignment. New hires use the manager's provider and model. Untick **Can hire teammates**
 on the manager to stop this.
 
 ### 8. More offices, and connecting them
@@ -186,12 +207,13 @@ on the manager to stop this.
 Click **+ New office** (up to 4). Each office has its own project, team and colour, shown as tabs
 in the top bar.
 
-To have offices work on different parts of the same project, open an office's card and tick the
-other offices under **Connected offices**. Connected offices:
+To have offices work on different parts of the same project, drag from the dot at the right of
+one room's header to another room. A dashed line joins them. (Ticking the other offices under
+**Connected offices** in the office card does the same.) Drawing a hand-off arrow between agents
+in two rooms connects the rooms too. Connected offices:
 
 - see each other's project and latest results,
-- can hand work to each other (the plane leaves through the door at the bottom of the
-  corridor, and the door sign lights up),
+- can hand work to each other,
 - share managers: a manager can assign work to agents in any connected office.
 
 **Kick off all connected offices** starts every connected manager at once. **Latest from
@@ -199,7 +221,7 @@ connected offices** shows their newest results; click one to jump there.
 
 ### 9. Message every office
 
-The **Message** bar runs along the bottom of the office floor. Click **Messages** (the chat
+The **Message** bar runs along the bottom of the canvas. Click **Messages** (the chat
 bubble in the top bar) or click in the bar, pick who it goes to, type the task and press Enter
 or **Send**:
 
@@ -220,26 +242,25 @@ that still shows how many new replies came in; click the strip or the **Messages
 open it again. The app remembers whether it was folded. **History** shows or hides the conversation, and
 the message history is kept between sessions.
 
-### 10. Second brain (server room)
+### 10. Second brain
 
-The server room sits above the work area in every office. Click it to connect a
-**second brain**: a
+Press **Second brain** at the bottom right of the canvas to connect a **second brain**: a
 folder of your notes, such as an Obsidian vault, a Logseq graph, or any folder of Markdown
 (`.md`) or text files.
 
-1. Click the server room, then **Connect a folder** and pick your notes folder.
-2. The app reads the notes (hidden folders such as `.obsidian` and `.git` are skipped). The
-   server lights turn green and the room shows how many notes it found.
+1. Press **Second brain**, then **Connect a folder** and pick your notes folder.
+2. The app reads the notes (hidden folders such as `.obsidian` and `.git` are skipped) and
+   shows how many it found. A dot on the **Second brain** button means one is connected.
 3. From then on, before each task an agent finds the notes that best match the task and uses
-   them in its work. This happens at its desk. The notes it used are listed under the
+   them in its work. The notes it used are listed under the
    result as **Note: ...**; click one to read it.
 
-Agents walk up to the server room console only when they're adding to the second brain: when
-the task mentions `/wiki-ingest` or `/autoresearch`, or the agent has a skill with one of those
-names. Their status then reads **Ingesting**. The app itself doesn't write to your notes; any
+When an agent is adding to the second brain (the task mentions `/wiki-ingest` or
+`/autoresearch`, or the agent has a skill with one of those names), its card reads
+**Ingesting**. The app itself doesn't write to your notes; any
 writing is done by the agent's skill or tools.
 
-Use **Try a search** in the server room to see which notes an agent would pick for a task.
+Use **Try a search** in the Second brain window to see which notes an agent would pick for a task.
 **Read again** picks up notes you've added or changed. To keep one agent out of your notes,
 untick **Look things up in the second brain** in its settings.
 

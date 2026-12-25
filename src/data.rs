@@ -26,7 +26,15 @@ pub struct Agent {
     pub visor: bool,
     pub office: String,
     pub slot: usize,
+    /// Older saves had one hand-off; read once into `handoffs`.
+    #[serde(skip_serializing)]
     pub handoff: Option<String>,
+    /// Agents this one's finished work flows to (the arrows on the canvas).
+    pub handoffs: Vec<String>,
+    /// Icon style, an index into scene::ICONS.
+    pub icon: u8,
+    /// Where the node sits on the canvas; None places it by slot.
+    pub pos: Option<[f32; 2]>,
     pub web: bool,
     pub skills: Vec<String>,
     pub task: String,
@@ -72,6 +80,9 @@ impl Default for Agent {
             office: String::new(),
             slot: 0,
             handoff: None,
+            handoffs: vec![],
+            icon: 0,
+            pos: None,
             web: false,
             skills: vec![],
             task: String::new(),
@@ -107,7 +118,7 @@ pub struct Settings {
     pub models: BTreeMap<String, Vec<String>>,
     /// Ollama's OpenAI-compatible address.
     pub ollama_url: String,
-    /// Folder of the second brain connected in the server room; empty when none.
+    /// Folder of the connected second brain; empty when none.
     pub brain_dir: String,
     /// The message bar is folded down to a slim strip.
     pub msg_collapsed: bool,
@@ -221,6 +232,8 @@ pub struct Office {
     pub folder: String,
     /// True once you've been asked to pick a folder and said not now.
     pub folder_asked: bool,
+    /// Where the room's frame sits on the canvas when it has no agents placed; None places it by order.
+    pub pos: Option<[f32; 2]>,
 }
 
 pub const MAX_OFFICES: usize = 4;
@@ -276,43 +289,33 @@ pub const HAIRC: [[u8; 3]; 6] = [
     [120, 84, 190],
     [196, 196, 206],
 ];
-pub const HAIRS: [&str; 6] = ["Short", "Bun", "Curly", "Long", "Mohawk", "Shaved"];
-
-#[derive(Clone, Copy, PartialEq)]
-pub enum Spot {
-    Desk,
-    Library,
-    Whiteboard,
-    Meeting,
-}
 
 pub struct Kind {
     pub key: &'static str,
     pub role: &'static str,
-    pub spot: Spot,
     pub web: bool,
     pub skills: &'static [&'static str],
     pub ins: &'static str,
 }
 
 pub const KINDS: &[Kind] = &[
-    Kind { key: "manager", role: "Manager", spot: Spot::Meeting, web: false, skills: &["workflow-loop"],
+    Kind { key: "manager", role: "Manager", web: false, skills: &["workflow-loop"],
         ins: "Lead the team. Break the office's project into clear pieces, give each teammate the part that fits their role, and say how the pieces fit together." },
-    Kind { key: "researcher", role: "Researcher", spot: Spot::Library, web: true, skills: &["autoresearch", "defuddle"],
+    Kind { key: "researcher", role: "Researcher", web: true, skills: &["autoresearch", "defuddle"],
         ins: "Gather the key facts, figures and open questions on the topic. Be specific, say where you are unsure, and keep notes tidy for a teammate." },
-    Kind { key: "writer", role: "Writer", spot: Spot::Desk, web: false, skills: &["writer"],
+    Kind { key: "writer", role: "Writer", web: false, skills: &["writer"],
         ins: "Turn the material into clear, engaging prose for a general reader, with a strong opening and short paragraphs." },
-    Kind { key: "editor", role: "Editor", spot: Spot::Desk, web: false, skills: &["editor"],
+    Kind { key: "editor", role: "Editor", web: false, skills: &["editor"],
         ins: "Tighten the text, fix errors and unclear phrasing, and return the improved final version followed by a three-bullet change log." },
-    Kind { key: "analyst", role: "Analyst", spot: Spot::Whiteboard, web: false, skills: &["critique", "steelman"],
+    Kind { key: "analyst", role: "Analyst", web: false, skills: &["critique", "steelman"],
         ins: "Break the problem down, compare the options with pros and cons, and finish with a clear recommendation and why." },
-    Kind { key: "planner", role: "Planner", spot: Spot::Whiteboard, web: false, skills: &["workflow-loop"],
+    Kind { key: "planner", role: "Planner", web: false, skills: &["workflow-loop"],
         ins: "Produce a step-by-step plan with order, rough timing and what could go wrong at each step." },
-    Kind { key: "designer", role: "UI designer", spot: Spot::Whiteboard, web: false, skills: &["emil-design-eng", "apple-design", "animate"],
+    Kind { key: "designer", role: "UI designer", web: false, skills: &["emil-design-eng", "apple-design", "animate"],
         ins: "Design and critique interfaces and motion with a high craft bar. Give concrete values: sizes, timings, easing curves." },
-    Kind { key: "coder", role: "Coder", spot: Spot::Desk, web: false, skills: &[],
+    Kind { key: "coder", role: "Coder", web: false, skills: &[],
         ins: "Write clean, commented code that solves the task, then explain briefly how to run it." },
-    Kind { key: "custom", role: "Generalist", spot: Spot::Desk, web: false, skills: &[],
+    Kind { key: "custom", role: "Generalist", web: false, skills: &[],
         ins: "Do the task carefully and clearly." },
 ];
 
@@ -723,10 +726,28 @@ pub fn download(p: &Path) -> std::io::Result<PathBuf> {
 }
 
 pub fn load() -> Store {
-    std::fs::read_to_string(data_path())
+    let mut st: Store = std::fs::read_to_string(data_path())
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    migrate(&mut st);
+    st
+}
+
+/// Brings older saves up to date.
+fn migrate(st: &mut Store) {
+    // saves from before the canvas: one hand-off each and no icon styles yet
+    let old = st.agents.iter().any(|a| a.handoff.is_some()) || st.agents.iter().all(|a| a.icon == 0 && a.pos.is_none());
+    for (i, a) in st.agents.iter_mut().enumerate() {
+        if let Some(h) = a.handoff.take() {
+            if !a.handoffs.contains(&h) {
+                a.handoffs.push(h);
+            }
+        }
+        if old {
+            a.icon = (i % 5) as u8;
+        }
+    }
 }
 
 pub fn save(store: &Store) -> Result<(), String> {
@@ -1090,6 +1111,20 @@ fn parse_skill_md(text: &str) -> (Option<String>, Option<String>, String) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reads_old_hand_offs() {
+        let json = r#"{"agents":[{"id":"a","name":"Ada","handoff":"b"},{"id":"b","name":"Milo"}]}"#;
+        let mut st: super::Store = serde_json::from_str(json).unwrap();
+        super::migrate(&mut st);
+        assert_eq!(st.agents[0].handoffs, vec!["b".to_string()]);
+        assert!(st.agents[0].handoff.is_none());
+        // a mix of icons, and the old field isn't written back
+        assert_ne!(st.agents[0].icon, st.agents[1].icon);
+        let out = serde_json::to_string(&st).unwrap();
+        assert!(!out.contains("\"handoff\""));
+        assert!(out.contains("\"handoffs\":[\"b\"]"));
+    }
+
     use super::*;
     #[test]
     fn output_helpers() {
